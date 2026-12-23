@@ -1145,7 +1145,9 @@ cookiesFile.addEventListener('change', async () => {
   try {
     const text = await file.text();
     if (selection !== cookiesSelection) return;
-    cookiesTextarea.value = text;
+    // The file contents stay in memory only; they are not mirrored into the
+    // textarea, so they never show up on screen.
+    cookiesTextarea.value = '';
     applyCookies(text, file.name, file.size);
   } catch {
     if (selection === cookiesSelection) {
