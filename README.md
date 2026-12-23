@@ -58,6 +58,7 @@ scripts/
 proxy/
   src/worker.js
   test/worker.test.mjs   12 tests
+  server.mjs              # same proxy logic as a Node server (residential egress)
   wrangler.toml
 .github/workflows/deploy-pages.yml
 ```
@@ -129,6 +130,18 @@ Response streams the upstream body; the real status, reason and headers come bac
   as a synthetic 429 bot check.
 - Methods: GET, HEAD, POST, OPTIONS. Bodies and responses are streamed, never buffered.
 - The key is visible in the frontend bundle. It keeps random sites and scanners off the Worker; it is not a secret.
+
+Run the same proxy on a normal machine (residential egress, e.g. behind Cloudflare Tunnel):
+
+```bash
+cd proxy
+# ACCESS_KEY and optional ALLOWED_ORIGINS come from the environment or proxy/.dev.vars
+ALLOWED_ORIGINS="https://xyztavo.github.io" ACCESS_KEY="<key>" PORT=8787 npm run serve
+```
+
+Or publish it with Cloudflare Tunnel: create a tunnel, add a Published application route
+`ytproxy.lunai.monster` → `http://127.0.0.1:8787`, save the token in `~/.cloudflared/ytproxy.token`, and run
+`cloudflared tunnel run --token-file ~/.cloudflared/ytproxy.token`.
 
 Deploy the Worker:
 
@@ -243,8 +256,15 @@ Workers share datacenter IPs. What the app does about it:
   `__Secure-3PSID` and `LOGIN_INFO`. A tiny file (under ~1 KB) usually means the export was made while logged out or
   from the wrong page. If the Log shows `The provided YouTube account cookies are no longer valid`, the file is stale:
   re-export it while signed in at youtube.com and load it again. The error message says which of these happened.
-- **Residential proxy.** For a permanent fix without cookies, run the proxy on a residential connection (the
-  `yt-dlp-wasm` repository includes a compatible Node proxy) and point `VITE_PROXY_URL` to it.
+- **Home proxy through Cloudflare Tunnel (current production setup).** The production build points
+  `VITE_PROXY_URL` at `https://ytproxy.lunai.monster/`, a Cloudflare Tunnel whose `cloudflared` connector runs on a
+  home machine together with `proxy/server.mjs` (`npm run serve`, listening on `127.0.0.1:8787`). YouTube therefore
+  sees the residential IP instead of Cloudflare's. Tunnel routing lives in the Cloudflare dashboard (Zero Trust →
+  Networking → Tunnels → `ytproxy` → Routes → `ytproxy.lunai.monster` → `http://127.0.0.1:8787`); the connector reads
+  its token from `~/.cloudflared/ytproxy.token`. On the host they run as systemd user units
+  (`yt-downloader-proxy.service` and `cloudflared-ytproxy.service`, linger enabled). While the home machine is off
+  the tunnel is down; switch the Proxy URL in the app, or `VITE_PROXY_URL` in the build, back to the Worker
+  (`https://yt-downloader-proxy.gustavocluna81.workers.dev/`) as a fallback.
 
 PO Token providers (used by cobalt and recommended by yt-dlp for the remaining PO-Token-gated formats) need a
 separate Node/Deno service running BotGuard; this project does not include one. Without cookies, high-resolution
