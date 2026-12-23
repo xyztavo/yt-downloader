@@ -273,20 +273,22 @@ export function estimateMp3Bytes(durationSeconds: number | null | undefined, kbp
 
 export interface DownloadPlan {
   kind: 'video' | 'audio';
-  /** Formatos que o yt-dlp deve baixar, em ordem. */
+  /** Formats yt-dlp must download, in order. */
   formatIds: string[];
-  /** Nome do arquivo final (sem caminho). */
+  /** Final file name (no path). */
   fileName: string;
-  /** Mime do arquivo final. */
+  /** MIME type of the final file. */
   mimeType: string;
-  /** Tamanho estimado do arquivo final em bytes (pode ser null). */
+  /** Estimated size of the final file in bytes (or null). */
   estimatedBytes: number | null;
-  /** Tamanho estimado de tudo que será baixado (fonte), em bytes. */
+  /** Estimated size of everything downloaded (source), in bytes. */
   downloadBytes: number | null;
-  /** true quando o ffmpeg precisa rodar. */
+  /** true when ffmpeg has to run. */
   needsConversion: boolean;
-  /** Descrição curta da conversão, para a interface. */
+  /** Short conversion description for the UI. */
   conversionLabel: string;
+  /** MP3 only: embed ID3 tags and cover art. */
+  embedMetadata?: boolean;
   videoFormatId?: string;
   audioFormatId?: string;
   mp3Bitrate?: number;
@@ -300,7 +302,7 @@ export function buildMp4Plan(info: YtInfo, option: Mp4Option): DownloadPlan {
   return {
     kind: 'video',
     formatIds,
-    fileName: `${safeTitle(info.title, info.id)} [${info.id}] ${option.qualityLabel}.mp4`,
+    fileName: `${safeTitle(info.title, info.id)} ${option.qualityLabel}.mp4`,
     mimeType: 'video/mp4',
     estimatedBytes: option.estimatedBytes,
     downloadBytes: option.estimatedBytes,
@@ -313,23 +315,24 @@ export function buildMp4Plan(info: YtInfo, option: Mp4Option): DownloadPlan {
   };
 }
 
-export function buildMp3Plan(info: YtInfo, source: Mp3Source, kbps: Mp3Bitrate): DownloadPlan {
+export function buildMp3Plan(info: YtInfo, source: Mp3Source, kbps: Mp3Bitrate, embedMetadata = true): DownloadPlan {
   const outputBytes = estimateMp3Bytes(info.duration, kbps);
   return {
     kind: 'audio',
     formatIds: [source.format.format_id],
-    fileName: `${safeTitle(info.title, info.id)} [${info.id}] ${kbps}kbps.mp3`,
+    fileName: `${safeTitle(info.title, info.id)} ${kbps}kbps.mp3`,
     mimeType: 'audio/mpeg',
     estimatedBytes: outputBytes,
     downloadBytes: source.estimatedBytes,
     needsConversion: true,
     conversionLabel: `Converting to MP3 ${kbps} kbps (stereo)`,
+    embedMetadata,
     audioFormatId: source.format.format_id,
     mp3Bitrate: kbps,
   };
 }
 
-/** Título seguro para nome de arquivo em Windows, macOS e Linux. */
+/** Safe file name on Windows, macOS and Linux. */
 export function safeTitle(title: string | null | undefined, fallback: string): string {
   const cleaned = (title ?? '')
     .normalize('NFC')

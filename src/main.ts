@@ -6,6 +6,7 @@ import './style.css';
 
 import type { BrowserFile, YtDlpProgress } from '@project516/yt-dlp-wasm';
 
+import { fetchCover, type CoverImage } from './cover';
 import { CancelledError, UserError, explainError, type ErrorInfo } from './errors';
 import { FfmpegConverter, mp3Args, muxArgs, type ConversionProgress } from './ffmpeg';
 import {
@@ -59,6 +60,7 @@ const qualitySelect = $<HTMLSelectElement>('quality');
 const videoDetail = $('video-detail');
 const videoWarning = $('video-warning');
 const bitrateSelect = $<HTMLSelectElement>('bitrate');
+const metadataCheck = $<HTMLInputElement>('mp3-metadata');
 const audioDetail = $('audio-detail');
 const audioWarning = $('audio-warning');
 const downloadBtn = $<HTMLButtonElement>('download');
@@ -372,7 +374,8 @@ function updatePlanView(): void {
       currentPlan = null;
     } else {
       const kbps = selectedBitrate();
-      const plan = buildMp3Plan(currentInfo, mp3Source, kbps);
+      const embedMetadata = metadataCheck.checked;
+      const plan = buildMp3Plan(currentInfo, mp3Source, kbps, embedMetadata);
       currentPlan = plan;
       const rate = formatBitrateKbps(mp3Source.format);
       const sourceLabel = mp3Source.fromVideo
@@ -381,7 +384,8 @@ function updatePlanView(): void {
       audioDetail.textContent =
         `Source: ${sourceLabel} → MP3 ${kbps} kbps · ` +
         `${plan.estimatedBytes !== null ? `~${formatBytes(plan.estimatedBytes)}` : 'size unknown'}` +
-        `${plan.downloadBytes !== null ? ` (download ~${formatBytes(plan.downloadBytes)})` : ''}`;
+        `${plan.downloadBytes !== null ? ` (download ~${formatBytes(plan.downloadBytes)})` : ''}` +
+        `${embedMetadata ? ' · tags + cover' : ''}`;
       setLargeFileWarning(audioWarning, plan);
     }
   }
@@ -533,6 +537,7 @@ function refreshControls(): void {
 
   qualitySelect.disabled = busy || mp4Options.length === 0;
   bitrateSelect.disabled = busy || mp3Source === null;
+  metadataCheck.disabled = busy || mp3Source === null;
   tabVideo.disabled = busy || mp4Options.length === 0;
   tabAudio.disabled = busy || mp3Source === null;
 
@@ -820,10 +825,24 @@ async function startDownload(): Promise<void> {
       const kbps = plan.mp3Bitrate ?? 192;
       conversionStarted = true;
       beginConversion(plan.conversionLabel);
+
+      // Optional MP3 metadata: ID3 title/artist + the video thumbnail as cover art.
+      let cover: CoverImage | null = null;
+      if (plan.embedMetadata) {
+        cover = await fetchCover(info);
+        if (token.canceled) throw new CancelledError();
+        if (!cover) appendLog('app', 'Thumbnail unavailable; writing tags without cover.');
+      }
+      const metadata = plan.embedMetadata
+        ? { title: info.title ?? '', artist: info.channel || info.uploader || '', coverName: cover?.name }
+        : undefined;
+      const inputs = [{ name: inputName, data: audio.data }];
+      if (cover) inputs.push({ name: cover.name, data: cover.data });
+
       const startedAt = performance.now();
       output = await converter.run({
-        inputs: [{ name: inputName, data: audio.data }],
-        args: mp3Args(inputName, kbps, 'output.mp3'),
+        inputs,
+        args: mp3Args(inputName, kbps, 'output.mp3', metadata),
         outputName: 'output.mp3',
         durationSeconds: info.duration ?? null,
         onProgress: (progress) => onConversionProgress(progress, plan.conversionLabel),
@@ -927,6 +946,7 @@ for (const tab of [tabVideo, tabAudio]) {
 
 qualitySelect.addEventListener('change', updatePlanView);
 bitrateSelect.addEventListener('change', updatePlanView);
+metadataCheck.addEventListener('change', updatePlanView);
 
 showLogBtn.addEventListener('click', () => {
   logPanel.open = true;

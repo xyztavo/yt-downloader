@@ -29,7 +29,9 @@ Browser (static Vite + TypeScript)
 - MP4 is always stream copy. Only direct https formats in an `mp4` container are eligible: H.264/AV1/VP9 video + AAC
   in `m4a`, or a progressive MP4 that already has both. HLS (`m3u8_native`) is excluded. Per height, H.264 + AAC wins;
   AV1 only appears where H.264 does not exist (usually 1440p and 2160p) and is labelled as such.
-- MP3 uses the highest-bitrate audio-only stream as source (falls back to the best progressive MP4).
+- MP3 uses the highest-bitrate audio-only stream as source (falls back to the best progressive MP4). The
+  "Metadata + thumbnail" checkbox (on by default) embeds ID3 title/artist tags and the video thumbnail as cover art.
+- Output names are the video title plus quality or bitrate (`Title 1080p60.mp4`, `Title 192kbps.mp3`); no video id.
 - Files ≥ 150 MB (`VITE_LARGE_FILE_MB`) show a warning and require confirmation. Everything stays in the tab's memory.
 - Assets (yt-dlp snapshot, Pyodide, ffmpeg core) are copied from the pinned npm packages into `public/` at build time;
   no CDN is needed by default.
@@ -44,10 +46,11 @@ src/
   formats.ts     MP4/MP3 selection logic
   ytdlp.ts       yt-dlp runtime, retries, one-format download
   ffmpeg.ts      ffmpeg.wasm merge / MP3 conversion
+  cover.ts       thumbnail lookup for MP3 cover art
   errors.ts      error messages
   util.ts        formatting
   types.ts
-tests/           41 unit tests + real YouTube format fixture
+tests/           44 unit tests + real YouTube format fixture
 scripts/
   copy-assets.mjs
   smoke-node.mjs
@@ -92,7 +95,7 @@ cached by the browser.
 ## Tests
 
 ```bash
-npm test                           # 41 unit tests
+npm test                           # 44 unit tests
 npm run typecheck
 (cd proxy && npm test)             # 11 proxy tests
 npm run smoke:node                 # yt-dlp in Node: list formats

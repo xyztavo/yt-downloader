@@ -1,4 +1,4 @@
-// Tipos do subconjunto do dicionário de informações do yt-dlp que usamos.
+// Subset of yt-dlp's info dictionary used by the app.
 
 export interface YtFormat {
   format_id: string;
@@ -19,11 +19,19 @@ export interface YtFormat {
   resolution?: string | null;
 }
 
+export interface YtThumbnail {
+  url?: string | null;
+  width?: number | null;
+  height?: number | null;
+  id?: string | null;
+}
+
 export interface YtInfo {
   id: string;
   title?: string | null;
   duration?: number | null;
   thumbnail?: string | null;
+  thumbnails?: YtThumbnail[] | null;
   uploader?: string | null;
   channel?: string | null;
   webpage_url?: string | null;
@@ -34,27 +42,27 @@ export interface YtInfo {
 
 export type VideoCodecFamily = 'h264' | 'av1' | 'other';
 
-/** Uma qualidade de vídeo MP4 pronta para baixar (vídeo sozinho ou já com áudio). */
+/** One MP4 quality ready to download (video-only or progressive). */
 export interface Mp4Option {
   height: number;
   fps: number | null;
-  /** Ex.: "1080p60" */
+  /** e.g. "1080p60" */
   qualityLabel: string;
-  /** Ex.: "H.264 + AAC" */
+  /** e.g. "H.264 + AAC" */
   codecLabel: string;
   family: VideoCodecFamily;
   video: YtFormat;
-  /** Faixa de áudio separada; null quando o vídeo já vem com áudio (progressivo). */
+  /** Separate audio track; null when the video already includes audio. */
   audio: YtFormat | null;
-  /** true quando é preciso juntar vídeo + áudio com ffmpeg (-c copy). */
+  /** true when video + audio must be merged with ffmpeg (-c copy). */
   needsMux: boolean;
   estimatedBytes: number | null;
 }
 
-/** Faixa de áudio escolhida como fonte para converter em MP3. */
+/** Audio track picked as the source for MP3 conversion. */
 export interface Mp3Source {
   format: YtFormat;
-  /** true quando o áudio foi extraído de um MP4 progressivo (não havia faixa só de áudio). */
+  /** true when the audio comes from a progressive MP4 (no audio-only track existed). */
   fromVideo: boolean;
   estimatedBytes: number | null;
 }

@@ -164,7 +164,7 @@ describe('pickMp4Options com dados reais do YouTube', () => {
     expect(plan.mimeType).toBe('video/mp4');
     expect(plan.needsConversion).toBe(true);
     expect(plan.conversionLabel).toMatch(/without re-encoding/);
-    expect(plan.fileName).toBe('Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film [aqz-KE-bpKQ] 720p60.mp4');
+    expect(plan.fileName).toBe('Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film 720p60.mp4');
     expect(plan.fileName.length).toBeLessThanOrEqual(180);
   });
 });
@@ -179,7 +179,8 @@ describe('pickMp3Source', () => {
     const plan = buildMp3Plan(fixture, source!, 192);
     expect(plan.formatIds).toEqual(['258']);
     expect(plan.mimeType).toBe('audio/mpeg');
-    expect(plan.fileName).toMatch(/\[aqz-KE-bpKQ\] 192kbps\.mp3$/);
+    expect(plan.fileName).toBe('Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film 192kbps.mp3');
+    expect(plan.embedMetadata).toBe(true);
     expect(plan.needsConversion).toBe(true);
     expect(plan.estimatedBytes).toBe(estimateMp3Bytes(fixture.duration, 192));
     expect(plan.estimatedBytes).toBe(635 * 192_000 / 8);
@@ -321,6 +322,6 @@ describe('seleção de áudio e utilitários', () => {
     expect(safeTitle('a'.repeat(200), 'id1')).toHaveLength(100);
     expect(safeTitle('Controle\u0000\u001fquebrado', 'id1')).toBe('Controle quebrado');
     const plan = buildMp4Plan(infoWith([PROGRESSIVE_360], { title: 'Título: com / barras?', id: 'xyz' }), pickMp4Options(infoWith([PROGRESSIVE_360]))[0]);
-    expect(plan.fileName).toBe('Título com barras [xyz] 360p.mp4');
+    expect(plan.fileName).toBe('Título com barras 360p.mp4');
   });
 });

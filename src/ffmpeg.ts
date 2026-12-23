@@ -44,18 +44,33 @@ export function muxArgs(videoName: string, audioName: string, outputName: string
   ];
 }
 
-/** Converte a faixa de áudio para MP3 em estéreo com o bitrate escolhido. */
-export function mp3Args(inputName: string, kbps: number, outputName: string): string[] {
-  return [
-    '-i', inputName,
-    '-vn',
-    '-map', '0:a:0',
-    '-ac', '2',
-    '-c:a', 'libmp3lame',
-    '-b:a', `${kbps}k`,
-    '-id3v2_version', '3',
-    '-y', outputName,
-  ];
+export interface Mp3Metadata {
+  title?: string;
+  artist?: string;
+  /** Name of the cover image input (already written to the ffmpeg FS). */
+  coverName?: string;
+}
+
+/** Converts the audio track to stereo MP3, optionally with ID3 tags and cover art. */
+export function mp3Args(inputName: string, kbps: number, outputName: string, metadata?: Mp3Metadata): string[] {
+  const args = ['-i', inputName];
+  if (metadata?.coverName) args.push('-i', metadata.coverName);
+  args.push('-map', '0:a:0');
+  if (metadata?.coverName) args.push('-map', '1:v:0');
+  args.push('-ac', '2', '-c:a', 'libmp3lame', '-b:a', `${kbps}k`);
+  if (metadata?.coverName) {
+    args.push(
+      '-c:v', 'copy',
+      '-disposition:v:0', 'attached_pic',
+      '-metadata:s:v:0', 'title=Album cover',
+      '-metadata:s:v:0', 'comment=Cover (front)',
+    );
+  }
+  args.push('-id3v2_version', '3');
+  if (metadata?.title) args.push('-metadata', `title=${metadata.title}`);
+  if (metadata?.artist) args.push('-metadata', `artist=${metadata.artist}`);
+  args.push('-y', outputName);
+  return args;
 }
 
 const isProgressEvent = (event: { time?: number }): event is { time: number } =>

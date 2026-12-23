@@ -367,6 +367,35 @@ select {
   cursor: not-allowed;
 }
 
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.check input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--fg);
+  cursor: pointer;
+}
+
+.check input:focus-visible {
+  outline: 1px solid var(--fg);
+  outline-offset: 2px;
+}
+
+.check:has(input:disabled) {
+  color: var(--dim);
+  cursor: not-allowed;
+}
+
 .detail {
   min-height: 1.6em;
   margin-top: 10px;
