@@ -25,6 +25,8 @@ jobs:
           node-version: 26
           cache: npm
 
+      - run: npm ci
+
       # Repository settings → Secrets and variables → Actions:
       #   Variable VITE_PROXY_URL = https://yt-downloader-proxy.SUBDOMAIN.workers.dev/
       #   Secret   VITE_PROXY_KEY = the same value as ACCESS_KEY on the Worker
