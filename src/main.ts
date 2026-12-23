@@ -6,6 +6,7 @@ import './style.css';
 
 import type { BrowserFile, YtDlpProgress } from '@project516/yt-dlp-wasm';
 
+import { mp3BitrateFor, mp4IndexFor, parseAutoLink, type AutoLink } from './autostart';
 import { fetchCover, type CoverImage } from './cover';
 import { CancelledError, UserError, explainError, type ErrorInfo } from './errors';
 import { FfmpegConverter, mp3Args, muxArgs, type ConversionProgress } from './ffmpeg';
@@ -88,6 +89,10 @@ const logPanel = $<HTMLDetailsElement>('log-panel');
 const logEl = $('log');
 const copyLogBtn = $<HTMLButtonElement>('copy-log');
 
+const cookiesFile = $<HTMLInputElement>('cookies-file');
+const cookiesClearBtn = $<HTMLButtonElement>('cookies-clear');
+const cookiesStatus = $('cookies-status');
+
 const settingsPanel = $<HTMLDetailsElement>('settings-panel');
 const proxyUrlInput = $<HTMLInputElement>('proxy-url');
 const proxyKeyInput = $<HTMLInputElement>('proxy-key');
@@ -136,6 +141,9 @@ let mp3Source: Mp3Source | null = null;
 let currentPlan: DownloadPlan | null = null;
 let activeKind: Kind = 'video';
 let resultUrl: string | null = null;
+/** cookies.txt text, kept in memory only (never persisted). */
+let cookiesText = '';
+let cookiesSelection = 0;
 
 // ---------------------------------------------------------------------------
 // Log
@@ -430,6 +438,29 @@ function selectKind(kind: Kind): void {
   updatePlanView();
 }
 
+/** Applies type/quality from a share link after the video was analyzed. */
+function applyAutoOptions(auto: AutoLink): void {
+  if (auto.type === 'mp3') {
+    if (mp3Source) {
+      bitrateSelect.value = String(mp3BitrateFor(auto.quality));
+      activeKind = 'audio';
+    }
+  } else if (mp4Options.length > 0) {
+    qualitySelect.value = String(mp4IndexFor(mp4Options, auto.quality));
+    activeKind = 'video';
+  }
+  syncTabs();
+  updatePlanView();
+}
+
+/** Share link flow: analyze the video, apply type/quality, start downloading. */
+async function runAuto(auto: AutoLink): Promise<void> {
+  urlInput.value = auto.video;
+  showUrlError('');
+  const ok = await analyze(auto.video, auto);
+  if (ok) await startDownload();
+}
+
 // ---------------------------------------------------------------------------
 // Progress bars
 
@@ -551,6 +582,8 @@ function refreshControls(): void {
   proxyKeyInput.disabled = busy;
   saveProxyBtn.disabled = busy;
   resetProxyBtn.disabled = busy;
+  cookiesFile.disabled = busy;
+  cookiesClearBtn.disabled = busy;
 }
 
 function setBusy(value: boolean): void {
@@ -613,16 +646,16 @@ function resetForNewAnalysis(): void {
   thumb.removeAttribute('src');
 }
 
-async function analyze(rawUrl: string): Promise<void> {
-  if (busy) return;
+async function analyze(rawUrl: string, auto: AutoLink | null = null): Promise<boolean> {
+  if (busy) return false;
   const url = validateVideoUrl(rawUrl);
-  if (!url) return;
+  if (!url) return false;
 
   clearError();
   hideCanceled();
   resetForNewAnalysis();
   const config = currentProxy();
-  if (!config) return;
+  if (!config) return false;
 
   const token: RunToken = { canceled: false, phase: 'analyze' };
   currentRun = token;
@@ -632,18 +665,19 @@ async function analyze(rawUrl: string): Promise<void> {
   engineStatus.hidden = false;
 
   try {
-    const ytdlp = await runtime.get(config);
-    if (token.canceled) return;
+    const ytdlp = await runtime.get(config, cookiesText);
+    if (token.canceled) return false;
     engineText.textContent = 'Fetching video info…';
 
     const info = await extractInfoWithRetry(ytdlp, url, {
       isCancelled: () => token.canceled,
+      useClientFallback: !cookiesText,
       onRetry: (attempt, retries) => {
         engineText.textContent = `Bot check. Retrying (${attempt} of ${retries})…`;
         appendLog('app', `YouTube bot check; retry ${attempt}/${retries}`);
       },
     });
-    if (token.canceled) return;
+    if (token.canceled) return false;
 
     const maybePlaylist = info as YtInfo & { entries?: unknown };
     if (maybePlaylist._type === 'playlist' || Array.isArray(maybePlaylist.entries)) {
@@ -671,11 +705,14 @@ async function analyze(rawUrl: string): Promise<void> {
     );
     renderMedia(info);
     populateOptions();
+    if (auto) applyAutoOptions(auto);
     phase = 'ready';
+    return true;
   } catch (error) {
-    if (token.canceled) return;
+    if (token.canceled) return false;
     phase = 'idle';
     showError(explainError(error, { proxyUrl: config.url }));
+    return false;
   } finally {
     if (currentRun === token) {
       engineStatus.hidden = true;
@@ -752,7 +789,7 @@ async function startDownload(): Promise<void> {
   try {
     // Usually the runtime is already loaded. After a canceled download it is
     // recreated here (fast, since the assets are in the browser cache).
-    const ytdlp = await runtime.get(config);
+    const ytdlp = await runtime.get(config, cookiesText);
     if (token.canceled) throw new CancelledError();
 
     const totalParts = plan.formatIds.length;
@@ -898,6 +935,11 @@ function cancelRun(): void {
 
 analyzeForm.addEventListener('submit', (event) => {
   event.preventDefault();
+  const auto = parseAutoLink(urlInput.value);
+  if (auto) {
+    void runAuto(auto);
+    return;
+  }
   void analyze(urlInput.value);
 });
 
@@ -905,22 +947,71 @@ urlInput.addEventListener('input', () => {
   if (urlInput.getAttribute('aria-invalid') === 'true') showUrlError('');
 });
 
-// Pasting a link starts analysis immediately. Pasting anywhere else on the page
-// also works when the text is a YouTube link (pastes into Log and fields are ignored).
+// Pasting a YouTube link starts analysis. Pasting a share link (or a YouTube
+// link with &type=... added) analyzes and starts the download. Pastes into
+// Proxy fields are ignored.
 document.addEventListener('paste', (event) => {
   if (busy) return;
   const text = event.clipboardData?.getData('text/plain')?.trim() ?? '';
   if (!text) return;
   const target = event.target;
-  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
-    if (target !== urlInput) return;
-  } else if (!/youtu\.?be|youtube\.com/i.test(text)) {
+  const inField = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
+  if (inField && target !== urlInput) return;
+
+  const auto = parseAutoLink(text);
+  if (auto) {
+    event.preventDefault();
+    showUrlError('');
+    void runAuto(auto);
     return;
   }
+  if (!inField && !/youtu\.?be|youtube\.com/i.test(text)) return;
   event.preventDefault();
   urlInput.value = text;
   showUrlError('');
   void analyze(text);
+});
+
+// Cookies: optional cookies.txt, kept in memory only. Changing them restarts
+// the runtime so yt-dlp picks them up.
+function applyCookies(text: string, name: string, size: number): void {
+  const changed = text !== cookiesText;
+  cookiesText = text;
+  cookiesStatus.textContent = text ? `${name} loaded (${formatBytes(size)})` : '';
+  cookiesClearBtn.hidden = !text;
+  if (!text) cookiesFile.value = '';
+  if (!changed) return;
+  runtime.terminate();
+  if (text) appendLog('app', `Cookies loaded (${formatBytes(size)})`);
+}
+
+cookiesFile.addEventListener('change', async () => {
+  if (busy) return;
+  const selection = ++cookiesSelection;
+  const file = cookiesFile.files?.[0];
+  if (!file) return applyCookies('', '', 0);
+  if (file.size > 2 * 1024 * 1024) {
+    cookiesFile.value = '';
+    applyCookies('', '', 0);
+    showToast('Cookies file is too large (max 2 MB).');
+    return;
+  }
+  try {
+    const text = await file.text();
+    if (selection === cookiesSelection) applyCookies(text, file.name, file.size);
+  } catch {
+    if (selection === cookiesSelection) {
+      cookiesFile.value = '';
+      applyCookies('', '', 0);
+      showToast("Couldn't read that file.");
+    }
+  }
+});
+
+cookiesClearBtn.addEventListener('click', () => {
+  if (busy) return;
+  cookiesSelection++;
+  applyCookies('', '', 0);
 });
 
 cancelAnalyzeBtn.addEventListener('click', cancelRun);
@@ -1009,3 +1100,15 @@ proxyKeyInput.value = proxyConfig.key;
 resetProgress();
 clearResult();
 refreshControls();
+
+// Share link on page load: /?url=...&type=mp3&quality=max (or ?v=ID...).
+const initialAuto = parseAutoLink(location.href);
+if (initialAuto) {
+  // Consume the query once so a refresh does not start another download.
+  try {
+    history.replaceState(null, '', location.pathname);
+  } catch {
+    /* file:// or sandboxed context */
+  }
+  void runAuto(initialAuto);
+}

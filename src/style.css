@@ -558,6 +558,46 @@ select {
   margin-top: 12px;
 }
 
+.fold .actions {
+  margin-top: 12px;
+}
+
+.file {
+  max-width: 100%;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+}
+
+.file::file-selector-button {
+  height: 30px;
+  margin-right: 10px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.file::file-selector-button:hover {
+  border-color: #4c4c53;
+  background: #161618;
+}
+
+.file:disabled {
+  color: var(--dim);
+  cursor: not-allowed;
+}
+
+.file:disabled::file-selector-button {
+  border-color: var(--line);
+  color: var(--dim);
+  cursor: not-allowed;
+}
+
 #copy-log {
   display: block;
   margin-left: auto;

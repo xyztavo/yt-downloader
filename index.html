@@ -158,6 +158,19 @@
         <pre id="log" class="log" tabindex="0"></pre>
       </details>
 
+      <details id="cookies-panel" class="fold">
+        <summary>Cookies</summary>
+        <p class="hint">
+          Optional cookies.txt (Netscape format) to get past YouTube's bot check. Kept in memory only, never saved,
+          and sent only through your proxy.
+        </p>
+        <div class="actions">
+          <input type="file" id="cookies-file" class="file" accept=".txt,text/plain" aria-label="cookies.txt" />
+          <button type="button" id="cookies-clear" class="link" hidden>Clear</button>
+        </div>
+        <p id="cookies-status" class="detail"></p>
+      </details>
+
       <details id="settings-panel" class="fold">
         <summary>Proxy</summary>
         <div class="field">

@@ -2,7 +2,13 @@
 // @project516/yt-dlp-wasm). O Worker é criado pela própria biblioteca; aqui
 // cuidamos do ciclo de vida (reaproveitar, encerrar para cancelar, recriar).
 
-import { createYtDlp, type BrowserFile, type YtDlp, type YtDlpProgress } from '@project516/yt-dlp-wasm';
+import {
+  createYtDlp,
+  type BrowserFile,
+  type YtDlp,
+  type YtDlpJsonOptions,
+  type YtDlpProgress,
+} from '@project516/yt-dlp-wasm';
 
 import { CancelledError, UserError, isTransientBotCheck } from './errors';
 import type { ProxyConfig, YtInfo } from './types';
@@ -46,8 +52,12 @@ export class YtDlpRuntime {
 
   constructor(private readonly onLog: (line: string) => void) {}
 
-  get(config: ProxyConfig): Promise<YtDlp> {
-    const key = JSON.stringify([config.url, config.key]);
+  /**
+   * Returns the runtime for this proxy + cookies pair. `cookies` is the text
+   * of a Netscape cookies.txt file (optional); it stays in memory only.
+   */
+  get(config: ProxyConfig, cookies = ''): Promise<YtDlp> {
+    const key = JSON.stringify([config.url, config.key, cookies]);
     if (this.instance && this.activeKey === key) return Promise.resolve(this.instance);
     if (this.pending && this.pendingToken) return this.pending;
 
@@ -57,6 +67,7 @@ export class YtDlpRuntime {
     const promise = createYtDlp({
       corsProxy: config.url,
       corsProxyKey: config.key || undefined,
+      cookies: cookies || undefined,
       snapshotURL: assetUrl('ytdlp/snapshot.bin'),
       pyodideIndexURL: assetUrl('pyodide/'),
       onLog: (line) => this.onLog(line),
@@ -114,24 +125,35 @@ function sleep(ms: number, isCancelled: () => boolean): Promise<void> {
   });
 }
 
+// Alternate player clients tried after a bot check, when no cookies are loaded.
+// The yt-dlp defaults (tv_samsung, visionos) are skipped here on purpose. Some
+// of these may only yield progressive 360p/HLS formats, which is still enough
+// for the fallback paths (the format picker simply offers what is usable).
+const FALLBACK_PLAYER_CLIENTS = ['web_safari', 'tv', 'mweb', 'web_embedded', 'android_vr'];
+
 export interface ExtractOptions {
   retries?: number;
   isCancelled: () => boolean;
-  /** Chamado antes de cada nova tentativa (1 = primeira repetição). */
+  /** Set to false when cookies are loaded (authenticated clients work better). */
+  useClientFallback?: boolean;
+  /** Called before each retry (1 = first retry). */
   onRetry?: (attempt: number, retries: number) => void;
 }
 
 /**
- * Extrai as informações do vídeo. Se o YouTube responder com verificação
- * anti-bot ou 429, tenta de novo algumas vezes: com IPs compartilhados do
- * Worker a resposta varia de uma requisição para outra.
+ * Extracts video info. When YouTube answers with a bot check or 429, retries a
+ * few times: shared Worker IPs are flagged intermittently, and from the second
+ * attempt on it also asks yt-dlp for alternate player clients.
  */
 export async function extractInfoWithRetry(ytdlp: YtDlp, url: string, options: ExtractOptions): Promise<YtInfo> {
   const retries = options.retries ?? 3;
+  const useFallback = options.useClientFallback ?? true;
   for (let attempt = 1; ; attempt++) {
     if (options.isCancelled()) throw new CancelledError();
     try {
-      const info = (await ytdlp.extractInfo(url, { noplaylist: true })) as YtInfo;
+      const extra: YtDlpJsonOptions =
+        attempt > 1 && useFallback ? { extractor_args: { youtube: { player_client: FALLBACK_PLAYER_CLIENTS } } } : {};
+      const info = (await ytdlp.extractInfo(url, { noplaylist: true, ...extra })) as YtInfo;
       if (options.isCancelled()) throw new CancelledError();
       return info;
     } catch (error) {

@@ -22,8 +22,8 @@ Browser (static Vite + TypeScript)
 
 - The library wraps upstream yt-dlp unmodified. Only its documented API is used (`createYtDlp`, `extractInfo`,
   `download`, `terminate`, `onLog`).
-- Pasting a link into the URL field (or anywhere on the page) starts analysis immediately; the Analyze button remains
-  as a fallback.
+- Pasting a YouTube link starts analysis. Opening or pasting an auto-start link (below) analyzes and downloads
+  immediately; the Analyze button remains as a fallback.
 - yt-dlp never merges anything here. The app downloads one format at a time, then ffmpeg.wasm merges video + audio or
   converts audio, so download and conversion have separate progress bars and cancellation.
 - MP4 is always stream copy. Only direct https formats in an `mp4` container are eligible: H.264/AV1/VP9 video + AAC
@@ -47,10 +47,11 @@ src/
   ytdlp.ts       yt-dlp runtime, retries, one-format download
   ffmpeg.ts      ffmpeg.wasm merge / MP3 conversion
   cover.ts       thumbnail lookup for MP3 cover art
+  autostart.ts   share-link parsing (?url=...&type=...&quality=...)
   errors.ts      error messages
   util.ts        formatting
   types.ts
-tests/           44 unit tests + real YouTube format fixture
+tests/           53 unit tests + real YouTube format fixture
 scripts/
   copy-assets.mjs
   smoke-node.mjs
@@ -95,7 +96,7 @@ cached by the browser.
 ## Tests
 
 ```bash
-npm test                           # 44 unit tests
+npm test                           # 53 unit tests
 npm run typecheck
 (cd proxy && npm test)             # 11 proxy tests
 npm run smoke:node                 # yt-dlp in Node: list formats
@@ -159,9 +160,52 @@ VITE_FFMPEG_CORE_URL=https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.13.0/dist/esm
 `copy-assets` then leaves `public/ffmpeg/` out and ffmpeg.wasm loads its core from jsDelivr at the same pinned
 version.
 
+## Auto-start links
+
+Open (or paste into the field) a link with options to analyze and start the download without further clicks:
+
+```
+https://USERNAME.github.io/yt-downloader/?url=https%3A%2F%2Fyoutu.be%2FVIDEO&type=mp3&quality=max
+https://USERNAME.github.io/yt-downloader/?url=VIDEO_ID&type=mp4&quality=1080
+https://USERNAME.github.io/yt-downloader/?v=VIDEO_ID&type=mp3&quality=320
+```
+
+- `url` or `link`: YouTube URL, `youtu.be/...`, or a bare video id; `v=VIDEO_ID` also works on the app URL.
+- `type`: `mp3` (or `audio`) or `mp4` (also the default when `type` is missing).
+- `quality` (alias `q`):
+  - MP3: `128`, `192`, `320`, or `max` (320). Default `192`.
+  - MP4: `max` (highest option listed, e.g. 2160p AV1), `h264` (best H.264), or a height such as `1080` / `720`
+    (exact height if available, otherwise the closest below). Default is the usual H.264 pick.
+- Pasting a YouTube URL with `&type=...` added, e.g. `https://www.youtube.com/watch?v=VIDEO&type=mp3&quality=max`,
+  works as an auto-start link too; a plain YouTube URL only analyzes.
+- The query string is removed from the address bar after it is read, so refreshing does not download again.
+- Large files (≥ 150 MB) still pause at the confirmation dialog.
+
+## Bot check
+
+YouTube sometimes answers requests from Cloudflare Workers with "Sign in to confirm you're not a bot", because
+Workers share datacenter IPs. What the app does about it:
+
+- **Automatic retries with other clients.** The first attempt uses yt-dlp's default clients. On a bot check or 429 it
+  retries up to 3 times, and from the second attempt on asks yt-dlp for alternate clients (`web_safari`, `tv`, `mweb`,
+  `web_embedded`, `android_vr`) instead of the defaults. Depending on the moment, these still return usable formats
+  (often progressive 360p MP4, enough for MP4 and MP3).
+- **Manual cookies.txt (optional).** Under **Cookies** you can load a Netscape `cookies.txt` exported from your own
+  browser. With cookies, yt-dlp uses authenticated clients and usually gets past the bot check. The file is read
+  locally, kept in memory only, never saved to localStorage, and sent only through your own Worker (which forwards it
+  to YouTube). Clear it when you are done. The app never reads browser cookies by itself.
+  When cookies are loaded, alternate-client fallback is disabled because authenticated defaults work better.
+- **Residential proxy.** For a permanent fix without cookies, run the proxy on a residential connection (the
+  `yt-dlp-wasm` repository includes a compatible Node proxy) and point `VITE_PROXY_URL` to it.
+
+PO Token providers (used by cobalt and recommended by yt-dlp for the remaining PO-Token-gated formats) need a
+separate Node/Deno service running BotGuard; this project does not include one. Without cookies, high-resolution
+formats are available whenever the Worker's IP is not flagged.
+
 ## Limits
 
-- No cookies/login: private, age-restricted, members-only or purchased videos are not supported.
+- Without cookies: private, age-restricted, members-only or purchased videos are not supported. A manually loaded
+  `cookies.txt` can help with the bot check and with content your account can access.
 - One video per link; playlists, channels and search are not supported.
 - Above 1080p YouTube usually offers only AV1 in MP4; VP9/WebM is not converted for MP4 (that would mean re-encoding).
 - Memory: download, temporary files and output live in the tab. A 300 MB MP4 can peak around 1 GB during the merge.

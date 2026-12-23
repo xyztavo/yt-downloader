@@ -102,13 +102,21 @@ export function explainError(error: unknown, context: { proxyUrl?: string } = {}
     };
   }
 
+  // Invalid cookies.txt.
+  if (has(raw, /does not look like a Netscape format cookies file|netscape cookie/i)) {
+    return {
+      title: 'Invalid cookies file',
+      detail: 'Load a cookies.txt exported in Netscape format (for example by a "Get cookies.txt" browser extension), or clear the Cookies field.',
+    };
+  }
+
   // YouTube bot check. (Not to be confused with "Sign in to confirm your age".)
   if (has(raw, /sign in to confirm[^.]{0,25}not a bot|not a bot|bot check/i)) {
     return {
       title: 'YouTube asked for a bot check',
       detail:
-        "YouTube flagged the proxy's IP (Cloudflare Workers share datacenter IPs). Try again in a few minutes; " +
-        'if it persists, run the proxy from a residential connection (see README). ' +
+        "YouTube flagged the proxy's IP (Cloudflare Workers share datacenter IPs). Load a cookies.txt under Cookies " +
+        '(optional, stays in memory), try again in a few minutes, or run the proxy on a residential connection. ' +
         `Detail: ${raw}`,
     };
   }
