@@ -309,8 +309,9 @@ function postEmbedProgress(phase: 'analyze' | 'download' | 'convert', ratio: num
 
 function postEmbedError(info: ErrorInfo): void {
   if (!embedPeer) return;
+  // Keep embedPeer: the embedding page may show this downloader so the user can
+  // fix the problem (e.g. load cookies) and retry; the result still goes back.
   postEmbed({ type: 'ytdlp:error', title: info.title, detail: info.detail });
-  embedPeer = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1099,6 +1100,12 @@ analyzeForm.addEventListener('submit', (event) => {
   const auto = parseInputCommand(urlInput.value) ?? parseAutoLink(urlInput.value);
   if (auto) {
     void runAuto(auto);
+    return;
+  }
+  // Inside an embedded job (Chartools), clicking Analyze again after fixing the
+  // problem (e.g. loading cookies) retries the job as MP3 and sends the result back.
+  if (embedPeer) {
+    void runAuto({ video: urlInput.value.trim(), type: 'mp3', quality: '192' });
     return;
   }
   void analyze(urlInput.value);
