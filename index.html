@@ -161,13 +161,23 @@
       <details id="cookies-panel" class="fold">
         <summary>Cookies</summary>
         <p class="hint">
-          Optional cookies.txt (Netscape format) to get past YouTube's bot check. Kept in memory only, never saved,
-          and sent only through your proxy.
+          Optional cookies.txt (Netscape format) to get past YouTube's bot check. Load a file or paste its contents.
+          Kept in memory only, never saved, and sent only through your proxy.
         </p>
         <div class="actions">
-          <input type="file" id="cookies-file" class="file" accept=".txt,text/plain" aria-label="cookies.txt" />
+          <input type="file" id="cookies-file" class="file" accept=".txt,text/plain" aria-label="cookies.txt file" />
           <button type="button" id="cookies-clear" class="link" hidden>Clear</button>
         </div>
+        <textarea
+          id="cookies-text"
+          class="cookies-text"
+          rows="4"
+          spellcheck="false"
+          autocomplete="off"
+          autocapitalize="off"
+          aria-label="cookies.txt contents"
+          placeholder="# Netscape HTTP Cookie File&#10;.youtube.com	TRUE	/	TRUE	0	NAME	value"
+        ></textarea>
         <p id="cookies-status" class="detail"></p>
       </details>
 

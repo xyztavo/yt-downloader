@@ -118,3 +118,25 @@ describe('isTransientBotCheck', () => {
     expect(isTransientBotCheck(new Error('Video unavailable'))).toBe(false);
   });
 });
+
+describe('explainError with cookies', () => {
+  const bot = new Error('ERROR: [youtube] abc: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.');
+
+  it('mentions the cookies file when cookies were loaded', () => {
+    const info = explainError(bot, { hasCookies: true });
+    expect(info.title).toBe('YouTube asked for a bot check');
+    expect(info.detail).toMatch(/even with the loaded cookies/);
+    expect(info.detail).not.toMatch(/Warning in the log/);
+  });
+
+  it('calls out rejected cookies when yt-dlp logged that they are no longer valid', () => {
+    const info = explainError(bot, { hasCookies: true, cookiesRejected: true });
+    expect(info.detail).toMatch(/rejected the loaded cookies/);
+    expect(info.detail).toMatch(/no longer valid/);
+  });
+
+  it('asks for cookies when none were loaded', () => {
+    const info = explainError(bot, {});
+    expect(info.detail).toMatch(/Load a cookies\.txt under Cookies/);
+  });
+});

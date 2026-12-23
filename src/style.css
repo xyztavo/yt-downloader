@@ -598,6 +598,40 @@ select {
   cursor: not-allowed;
 }
 
+.cookies-text {
+  display: block;
+  width: 100%;
+  min-height: 86px;
+  margin-top: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--field);
+  color: var(--fg);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.cookies-text::placeholder {
+  color: var(--dim);
+}
+
+.cookies-text:hover {
+  border-color: var(--line-strong);
+}
+
+.cookies-text:focus-visible {
+  outline: none;
+  border-color: var(--muted);
+}
+
+.cookies-text:disabled {
+  color: var(--dim);
+  cursor: not-allowed;
+}
+
 #copy-log {
   display: block;
   margin-left: auto;

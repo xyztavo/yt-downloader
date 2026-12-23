@@ -90,6 +90,7 @@ const logEl = $('log');
 const copyLogBtn = $<HTMLButtonElement>('copy-log');
 
 const cookiesFile = $<HTMLInputElement>('cookies-file');
+const cookiesTextarea = $<HTMLTextAreaElement>('cookies-text');
 const cookiesClearBtn = $<HTMLButtonElement>('cookies-clear');
 const cookiesStatus = $('cookies-status');
 
@@ -144,6 +145,8 @@ let resultUrl: string | null = null;
 /** cookies.txt text, kept in memory only (never persisted). */
 let cookiesText = '';
 let cookiesSelection = 0;
+/** Set when yt-dlp logs that the provided cookies are no longer valid. */
+let cookiesRejected = false;
 
 // Embed mode (hidden iframe in Chartools): the parent window sends
 // {type:'ytdlp:start', requestId, url, format, quality} and receives
@@ -177,6 +180,9 @@ function renderLogs(): void {
 function appendLog(prefix: 'yt-dlp' | 'ffmpeg' | 'app', raw: string): void {
   const line = cleanLogLine(raw);
   if (!line) return;
+  if (prefix === 'yt-dlp' && /provided YouTube account cookies are no longer valid|cookies are no longer valid/i.test(line)) {
+    cookiesRejected = true;
+  }
   const time = new Date().toLocaleTimeString('en-GB', { hour12: false });
   for (const part of line.split(/\r?\n/)) {
     if (!part.trim()) continue;
@@ -629,6 +635,7 @@ function refreshControls(): void {
   saveProxyBtn.disabled = busy;
   resetProxyBtn.disabled = busy;
   cookiesFile.disabled = busy;
+  cookiesTextarea.disabled = busy;
   cookiesClearBtn.disabled = busy;
 }
 
@@ -794,7 +801,7 @@ async function analyze(rawUrl: string, auto: AutoLink | null = null): Promise<bo
   } catch (error) {
     if (token.canceled) return false;
     phase = 'idle';
-    const info = explainError(error, { proxyUrl: config.url });
+    const info = explainError(error, { proxyUrl: config.url, hasCookies: Boolean(cookiesText), cookiesRejected });
     showError(info);
     postEmbedError(info);
     return false;
@@ -989,7 +996,7 @@ async function startDownload(): Promise<void> {
       setBar(downloadBar, downloadFill, null, 'error');
       downloadPercent.textContent = 'Failed';
     }
-    const info = explainError(error, { proxyUrl: config.url });
+    const info = explainError(error, { proxyUrl: config.url, hasCookies: Boolean(cookiesText), cookiesRejected });
     showError(info);
     postEmbedError(info);
   } finally {
@@ -1102,14 +1109,21 @@ document.addEventListener('paste', (event) => {
   void analyze(text);
 });
 
-// Cookies: optional cookies.txt, kept in memory only. Changing them restarts
-// the runtime so yt-dlp picks them up.
+// Cookies: optional cookies.txt, kept in memory only. The file picker fills the
+// textarea; either source can be used, and the textarea accepts a paste directly.
+// Changing them restarts the runtime so yt-dlp picks them up.
+let cookiesInputTimer: number | undefined;
+
 function applyCookies(text: string, name: string, size: number): void {
   const changed = text !== cookiesText;
   cookiesText = text;
-  cookiesStatus.textContent = text ? `${name} loaded (${formatBytes(size)})` : '';
+  if (changed) cookiesRejected = false;
+  cookiesStatus.textContent = text ? `${name || 'Cookies'} loaded (${formatBytes(size)})` : '';
   cookiesClearBtn.hidden = !text;
-  if (!text) cookiesFile.value = '';
+  if (!text) {
+    cookiesFile.value = '';
+    cookiesTextarea.value = '';
+  }
   if (!changed) return;
   runtime.terminate();
   if (text) appendLog('app', `Cookies loaded (${formatBytes(size)})`);
@@ -1118,6 +1132,7 @@ function applyCookies(text: string, name: string, size: number): void {
 cookiesFile.addEventListener('change', async () => {
   if (busy) return;
   const selection = ++cookiesSelection;
+  window.clearTimeout(cookiesInputTimer);
   const file = cookiesFile.files?.[0];
   if (!file) return applyCookies('', '', 0);
   if (file.size > 2 * 1024 * 1024) {
@@ -1128,7 +1143,9 @@ cookiesFile.addEventListener('change', async () => {
   }
   try {
     const text = await file.text();
-    if (selection === cookiesSelection) applyCookies(text, file.name, file.size);
+    if (selection !== cookiesSelection) return;
+    cookiesTextarea.value = text;
+    applyCookies(text, file.name, file.size);
   } catch {
     if (selection === cookiesSelection) {
       cookiesFile.value = '';
@@ -1138,9 +1155,23 @@ cookiesFile.addEventListener('change', async () => {
   }
 });
 
+cookiesTextarea.addEventListener('input', () => {
+  if (busy) return;
+  window.clearTimeout(cookiesInputTimer);
+  cookiesInputTimer = window.setTimeout(() => {
+    if (busy) return;
+    cookiesSelection++;
+    cookiesFile.value = '';
+    const value = cookiesTextarea.value.trim() ? cookiesTextarea.value : '';
+    const size = new TextEncoder().encode(value).length;
+    applyCookies(value, '', size);
+  }, 250);
+});
+
 cookiesClearBtn.addEventListener('click', () => {
   if (busy) return;
   cookiesSelection++;
+  window.clearTimeout(cookiesInputTimer);
   applyCookies('', '', 0);
 });
 
@@ -1236,11 +1267,14 @@ const embedMode = new URLSearchParams(location.search).has('embed');
 // Embedded in an iframe: tell the parent (Chartools) that the message
 // listener is ready. The parent then sends ytdlp:start with the video URL.
 if (embedMode && window.parent !== window) {
-  let parentOrigin = '';
-  try {
-    if (document.referrer) parentOrigin = new URL(document.referrer).origin;
-  } catch {
-    /* invalid referrer */
+  let parentOrigin = new URLSearchParams(location.search).get('origin')?.trim() ?? '';
+  if (parentOrigin && !isEmbedOrigin(parentOrigin)) parentOrigin = '';
+  if (!parentOrigin) {
+    try {
+      if (document.referrer) parentOrigin = new URL(document.referrer).origin;
+    } catch {
+      /* invalid referrer */
+    }
   }
   if (!parentOrigin) {
     const ancestors = (location as Location & { ancestorOrigins?: DOMStringList }).ancestorOrigins;

@@ -51,7 +51,7 @@ src/
   errors.ts      error messages
   util.ts        formatting
   types.ts
-tests/           58 unit tests + real YouTube format fixture
+tests/           61 unit tests + real YouTube format fixture
 scripts/
   copy-assets.mjs
   smoke-node.mjs
@@ -96,7 +96,7 @@ cached by the browser.
 ## Tests
 
 ```bash
-npm test                           # 58 unit tests
+npm test                           # 61 unit tests
 npm run typecheck
 (cd proxy && npm test)             # 12 proxy tests
 npm run smoke:node                 # yt-dlp in Node: list formats
@@ -234,10 +234,15 @@ Workers share datacenter IPs. What the app does about it:
   `web_embedded`, `android_vr`) instead of the defaults. Depending on the moment, these still return usable formats
   (often progressive 360p MP4, enough for MP4 and MP3).
 - **Manual cookies.txt (optional).** Under **Cookies** you can load a Netscape `cookies.txt` exported from your own
-  browser. With cookies, yt-dlp uses authenticated clients and usually gets past the bot check. The file is read
-  locally, kept in memory only, never saved to localStorage, and sent only through your own Worker (which forwards it
-  to YouTube). Clear it when you are done. The app never reads browser cookies by itself.
-  When cookies are loaded, alternate-client fallback is disabled because authenticated defaults work better.
+  browser, either as a file or by pasting its text into the box. With valid cookies, yt-dlp uses authenticated clients
+  and usually gets past the bot check. The file is read locally, kept in memory only, never saved to localStorage, and
+  sent only through your own Worker (which forwards it to YouTube). Clear it when you are done. The app never reads
+  browser cookies by itself. When cookies are loaded, alternate-client fallback is disabled because authenticated
+  defaults work better.
+  A logged-in YouTube export is usually several KB and includes cookies named `SAPISID`, `__Secure-1PSID` /
+  `__Secure-3PSID` and `LOGIN_INFO`. A tiny file (under ~1 KB) usually means the export was made while logged out or
+  from the wrong page. If the Log shows `The provided YouTube account cookies are no longer valid`, the file is stale:
+  re-export it while signed in at youtube.com and load it again. The error message says which of these happened.
 - **Residential proxy.** For a permanent fix without cookies, run the proxy on a residential connection (the
   `yt-dlp-wasm` repository includes a compatible Node proxy) and point `VITE_PROXY_URL` to it.
 

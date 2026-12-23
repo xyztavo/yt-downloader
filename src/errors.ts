@@ -30,7 +30,10 @@ function has(raw: string, pattern: RegExp): boolean {
 }
 
 /** Converts any error into a title + detail pair. */
-export function explainError(error: unknown, context: { proxyUrl?: string } = {}): ErrorInfo {
+export function explainError(
+  error: unknown,
+  context: { proxyUrl?: string; hasCookies?: boolean; cookiesRejected?: boolean } = {},
+): ErrorInfo {
   if (error instanceof UserError) return { title: error.title, detail: error.message };
 
   const raw =
@@ -112,13 +115,24 @@ export function explainError(error: unknown, context: { proxyUrl?: string } = {}
 
   // YouTube bot check. (Not to be confused with "Sign in to confirm your age".)
   if (has(raw, /sign in to confirm[^.]{0,25}not a bot|not a bot|bot check/i)) {
-    return {
-      title: 'YouTube asked for a bot check',
-      detail:
+    let advice: string;
+    let rejection = '';
+    if (context.cookiesRejected) {
+      advice =
+        'YouTube rejected the loaded cookies.txt (they are expired, rotated or incomplete). Export a fresh file while ' +
+        'signed in at youtube.com and load it again under Cookies.';
+      rejection = ' Warning in the log: "The provided YouTube account cookies are no longer valid".';
+    } else if (context.hasCookies) {
+      advice =
+        "YouTube still flagged the proxy's IP even with the loaded cookies. The file may be incomplete or not from a " +
+        'signed-in session: export a fresh cookies.txt at youtube.com and load it again, or run the proxy on a ' +
+        'residential connection.';
+    } else {
+      advice =
         "YouTube flagged the proxy's IP (Cloudflare Workers share datacenter IPs). Load a cookies.txt under Cookies " +
-        '(optional, stays in memory), try again in a few minutes, or run the proxy on a residential connection. ' +
-        `Detail: ${raw}`,
-    };
+        '(optional, stays in memory), try again in a few minutes, or run the proxy on a residential connection.';
+    }
+    return { title: 'YouTube asked for a bot check', detail: `${advice}${rejection} Detail: ${raw}` };
   }
 
   // Format unavailable.
