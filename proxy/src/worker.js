@@ -186,6 +186,38 @@ export default {
     }
     clearTimeout(timer);
 
+    // YouTube answers flagged IPs with a redirect to Google's "sorry" CAPTCHA.
+    // Surface that as HTTP 429 so yt-dlp reports a rate limit/bot check (and
+    // the app retries with other player clients) instead of a blocked domain.
+    if (upstream.status >= 300 && upstream.status < 400) {
+      const location = upstream.headers.get('location');
+      if (location) {
+        try {
+          const redirect = new URL(location, target);
+          if (/(^|\.)google\.com$/i.test(redirect.hostname) && /^\/sorry(?:\/|$)/.test(redirect.pathname)) {
+            try {
+              await upstream.body?.cancel();
+            } catch {
+              /* body already consumed or empty */
+            }
+            return new Response("Sign in to confirm you're not a bot. YouTube flagged this proxy IP.\n", {
+              status: 200,
+              headers: {
+                ...cors,
+                'Cache-Control': 'no-store',
+                'Content-Type': 'text/plain; charset=utf-8',
+                'X-Ytdlp-Status': '429',
+                'X-Ytdlp-Reason': 'Too Many Requests',
+                'X-Ytdlp-Response-Headers': asciiJson([['content-type', 'text/plain; charset=utf-8']]),
+              },
+            });
+          }
+        } catch {
+          /* relative or malformed Location: relay it as-is */
+        }
+      }
+    }
+
     // O corpo é repassado como stream (sem await upstream.arrayBuffer()), então
     // downloads grandes e respostas 206 parcial (Range) fluem sem buffer.
     const responseHeaders = {

@@ -57,7 +57,7 @@ scripts/
   smoke-node.mjs
 proxy/
   src/worker.js
-  test/worker.test.mjs   11 tests
+  test/worker.test.mjs   12 tests
   wrangler.toml
 .github/workflows/deploy-pages.yml
 ```
@@ -98,7 +98,7 @@ cached by the browser.
 ```bash
 npm test                           # 53 unit tests
 npm run typecheck
-(cd proxy && npm test)             # 11 proxy tests
+(cd proxy && npm test)             # 12 proxy tests
 npm run smoke:node                 # yt-dlp in Node: list formats
 npm run smoke:node -- "https://www.youtube.com/watch?v=jNQXAC9IVRw" 140   # download one format to a temp dir
 npm run build && npm run preview   # production build on :4173
@@ -125,7 +125,8 @@ Response streams the upstream body; the real status, reason and headers come bac
 - Origins: exact list in `ALLOWED_ORIGINS` (`http://localhost:*` supported). `*` is rejected.
 - Key: `ACCESS_KEY` is required; requests without a matching `X-Ytdlp-Key` get 403.
 - Targets: https only, default port, no credentials, and only `youtube.com`, `youtu.be`, `youtube-nocookie.com`,
-  `googlevideo.com` or their subdomains.
+  `googlevideo.com` or their subdomains. A redirect to `google.com/sorry` is never fetched: it is returned to yt-dlp
+  as a synthetic 429 bot check.
 - Methods: GET, HEAD, POST, OPTIONS. Bodies and responses are streamed, never buffered.
 - The key is visible in the frontend bundle. It keeps random sites and scanners off the Worker; it is not a secret.
 
@@ -186,6 +187,9 @@ https://USERNAME.github.io/yt-downloader/?v=VIDEO_ID&type=mp3&quality=320
 YouTube sometimes answers requests from Cloudflare Workers with "Sign in to confirm you're not a bot", because
 Workers share datacenter IPs. What the app does about it:
 
+- **Google "sorry" redirects become a clear 429.** When YouTube flags the IP it redirects the watch page to
+  `google.com/sorry`. The Worker does not follow or relay that host; it answers the yt-dlp request with a synthetic
+  HTTP 429 ("Sign in to confirm you're not a bot") so the app can classify it as a bot check.
 - **Automatic retries with other clients.** The first attempt uses yt-dlp's default clients. On a bot check or 429 it
   retries up to 3 times, and from the second attempt on asks yt-dlp for alternate clients (`web_safari`, `tv`, `mweb`,
   `web_embedded`, `android_vr`) instead of the defaults. Depending on the moment, these still return usable formats

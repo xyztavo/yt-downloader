@@ -132,6 +132,8 @@ test('bloqueia destinos fora do YouTube, http, credenciais e portas não padrão
       ['https://user:pass@www.youtube.com/x', 403, 'Credentials in target URL are not allowed'],
       ['https://www.youtube.com:8443/x', 403, 'Only the default HTTPS port is allowed'],
       ['ftp://www.youtube.com/x', 403, 'Only https targets are allowed'],
+      ['https://www.google.com/sorry/index?continue=https://www.youtube.com/', 403, 'Target domain not allowed'],
+      ['https://www.google.com/search?q=youtube', 403, 'Target domain not allowed'],
       ['not a url', 400, 'Invalid url parameter'],
     ];
     for (const [target, status, message] of cases) {
@@ -147,6 +149,24 @@ test('bloqueia destinos fora do YouTube, http, credenciais e portas não padrão
     assert.equal(await missing.text(), 'Missing url parameter');
     assert.equal(calls.length, 0);
   });
+});
+
+test('transforma o redirecionamento para google.com/sorry em 429 (bot check)', async () => {
+  await withFetch(
+    async () =>
+      new Response(null, {
+        status: 302,
+        headers: { Location: 'https://www.google.com/sorry/index?continue=https://www.youtube.com/watch%3Fv%3Dx' },
+      }),
+    async () => {
+      const response = await worker.fetch(proxyRequest('https://www.youtube.com/watch?v=x'), ENV);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('X-Ytdlp-Status'), '429');
+      assert.equal(response.headers.get('X-Ytdlp-Reason'), 'Too Many Requests');
+      assert.equal(response.headers.get('Access-Control-Allow-Origin'), ORIGIN);
+      assert.match(await response.text(), /Sign in to confirm you're not a bot/);
+    },
+  );
 });
 
 test('repassa streaming, status, cabeçalhos e Range sem bufferizar', async () => {
