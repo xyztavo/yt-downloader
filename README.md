@@ -256,15 +256,18 @@ Workers share datacenter IPs. What the app does about it:
   `__Secure-3PSID` and `LOGIN_INFO`. A tiny file (under ~1 KB) usually means the export was made while logged out or
   from the wrong page. If the Log shows `The provided YouTube account cookies are no longer valid`, the file is stale:
   re-export it while signed in at youtube.com and load it again. The error message says which of these happened.
-- **Home proxy through Cloudflare Tunnel (current production setup).** The production build points
-  `VITE_PROXY_URL` at `https://ytproxy.lunai.monster/`, a Cloudflare Tunnel whose `cloudflared` connector runs on a
-  home machine together with `proxy/server.mjs` (`npm run serve`, listening on `127.0.0.1:8787`). YouTube therefore
-  sees the residential IP instead of Cloudflare's. Tunnel routing lives in the Cloudflare dashboard (Zero Trust →
-  Networking → Tunnels → `ytproxy` → Routes → `ytproxy.lunai.monster` → `http://127.0.0.1:8787`); the connector reads
-  its token from `~/.cloudflared/ytproxy.token`. On the host they run as systemd user units
-  (`yt-downloader-proxy.service` and `cloudflared-ytproxy.service`, linger enabled). While the home machine is off
-  the tunnel is down; switch the Proxy URL in the app, or `VITE_PROXY_URL` in the build, back to the Worker
-  (`https://yt-downloader-proxy.gustavocluna81.workers.dev/`) as a fallback.
+- **Home proxy through Cloudflare Tunnel (optional).** The production build points `VITE_PROXY_URL` at the Worker
+  (`https://yt-downloader-proxy.gustavocluna81.workers.dev/`), which is always on. When the Cloudflare IP is flagged
+  and cookies are not an option, the same proxy can run on a residential connection behind Cloudflare Tunnel:
+  `https://ytproxy.lunai.monster/` → `http://127.0.0.1:8787`, with `cloudflared` and `proxy/server.mjs`
+  (`npm run serve`) on a home machine (`~/.cloudflared/ytproxy.token`; systemd user units `yt-downloader-proxy` and
+  `cloudflared-ytproxy`, linger enabled). YouTube then sees the residential IP. It only works while that machine is
+  on; while it is off, switch the Proxy URL in the app (or `VITE_PROXY_URL` in the build) back to the Worker.
+- **Cookies that actually authenticate.** A `cookies.txt` exported while logged out only contains guest cookies
+  (`VISITOR_INFO1_LIVE`, `PREF`, `YSC`, `GPS`, `__Secure-YNID`, `__Secure-ROLLOUT_TOKEN`…) and changes nothing. A
+  logged-in export is several KB, contains `HttpOnly` lines and includes `SAPISID`, `__Secure-1PSID` /
+  `__Secure-3PSID` and `LOGIN_INFO`. Use a secondary account if possible: YouTube may rate-limit or flag accounts
+  used through download tools.
 
 PO Token providers (used by cobalt and recommended by yt-dlp for the remaining PO-Token-gated formats) need a
 separate Node/Deno service running BotGuard; this project does not include one. Without cookies, high-resolution
