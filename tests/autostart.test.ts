@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { mp3BitrateFor, mp4IndexFor, parseAutoLink } from '../src/autostart';
+import { mp3BitrateFor, mp4IndexFor, parseAutoLink, parseInputCommand } from '../src/autostart';
 import type { Mp4Option } from '../src/types';
 
 const mp4 = (height: number, family: Mp4Option['family']): Mp4Option => ({
@@ -95,6 +95,14 @@ describe('q= (custom search engine) links', () => {
     });
   });
 
+  it('accepts a trailing bang in the q= value too', () => {
+    expect(parseAutoLink('?q=https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw+!mp3')).toEqual({
+      video: 'https://youtu.be/jNQXAC9IVRw',
+      type: 'mp3',
+      quality: 'max',
+    });
+  });
+
   it('accepts an optional quality token before the link', () => {
     expect(parseAutoLink('?q=!mp3+192+https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw')).toEqual({
       video: 'https://youtu.be/jNQXAC9IVRw',
@@ -118,6 +126,48 @@ describe('q= (custom search engine) links', () => {
     expect(parseAutoLink('?q=some+random+search')).toBeNull();
     expect(parseAutoLink('?q=!mp3')).toBeNull();
     expect(parseAutoLink('?q=')).toBeNull();
+  });
+});
+
+describe('parseInputCommand (bang typed/pasted with the link)', () => {
+  it('accepts a trailing !mp3 after a full watch URL with extra params', () => {
+    expect(
+      parseInputCommand('https://www.youtube.com/watch?v=Pv79OmdQtgQ&list=RDPv79OmdQtgQ&start_radio=1 !mp3'),
+    ).toEqual({
+      video: 'https://www.youtube.com/watch?v=Pv79OmdQtgQ&list=RDPv79OmdQtgQ&start_radio=1',
+      type: 'mp3',
+      quality: 'max',
+    });
+  });
+
+  it('accepts the bang and an optional quality token in any order', () => {
+    expect(parseInputCommand('!mp4 1080 https://youtu.be/jNQXAC9IVRw')).toEqual({
+      video: 'https://youtu.be/jNQXAC9IVRw',
+      type: 'mp4',
+      quality: '1080',
+    });
+    expect(parseInputCommand('!mp3 192 https://youtu.be/jNQXAC9IVRw')).toEqual({
+      video: 'https://youtu.be/jNQXAC9IVRw',
+      type: 'mp3',
+      quality: '192',
+    });
+    expect(parseInputCommand('https://youtu.be/jNQXAC9IVRw 720 !mp4')).toEqual({
+      video: 'https://youtu.be/jNQXAC9IVRw',
+      type: 'mp4',
+      quality: '720',
+    });
+    expect(parseInputCommand('!mp3 https://youtu.be/jNQXAC9IVRw')).toEqual({
+      video: 'https://youtu.be/jNQXAC9IVRw',
+      type: 'mp3',
+      quality: 'max',
+    });
+  });
+
+  it('returns null for plain links and unknown bangs', () => {
+    expect(parseInputCommand('https://youtu.be/jNQXAC9IVRw')).toBeNull();
+    expect(parseInputCommand('https://youtu.be/jNQXAC9IVRw !g')).toBeNull();
+    expect(parseInputCommand('!mp3')).toBeNull();
+    expect(parseInputCommand('')).toBeNull();
   });
 });
 

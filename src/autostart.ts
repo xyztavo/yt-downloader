@@ -7,6 +7,9 @@
 //   mp4: max (highest listed) | h264 (best H.264) | a height like 1080 or 720
 //        (exact height, otherwise the closest one below; default is the usual H.264 pick)
 
+// Comments in the module header mention the ?q= form; parseAutoTokens also
+// accepts trailing bangs, so "?q=<url> !mp3" works as well.
+
 import { MP3_BITRATES, type Mp3Bitrate } from './formats';
 import type { Mp4Option } from './types';
 
@@ -56,33 +59,52 @@ function normalizeVideoInput(raw: string): string | null {
   return null;
 }
 
-function parseSearchQuery(q: string): AutoLink | null {
-  let rest = q.trim();
-  if (!rest) return null;
+/**
+ * Parses a loose command: tokens may appear in any order, e.g.
+ * "!mp3 192 <url>", "<url> !mp3", "!mp4 1080 <url>", or just "<url>".
+ */
+function parseAutoTokens(
+  text: string,
+  options: { requireBang?: boolean; defaultType?: AutoType } = {},
+): AutoLink | null {
+  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return null;
 
-  let type: AutoType = 'mp4';
-  let quality: string | null = null;
-  const bang = /^!([a-z0-9]+)(?:\s+([\s\S]*))?$/i.exec(rest);
-  if (bang) {
-    const preset = Q_BANGS[bang[1].toLowerCase()];
-    if (!preset) return null; // somebody else's bang
-    type = preset.type;
-    quality = preset.quality;
-    rest = (bang[2] ?? '').trim();
-  }
+  let type: AutoType = options.defaultType ?? 'mp4';
+  let presetQuality: string | null = null;
+  let explicitQuality: string | null = null;
+  let bangSeen = false;
+  const rest: string[] = [];
 
-  // Optional quality token before the link: "!mp3 192 <link>", "!mp4 1080 <link>".
-  const withQuality = /^(max|best|h264|\d{2,4}(?:p|kbps)?)\s+([\s\S]+)$/i.exec(rest);
-  if (withQuality) {
-    const candidate = normalizeVideoInput(withQuality[2]);
-    if (candidate) {
-      quality = withQuality[1].toLowerCase();
-      rest = withQuality[2].trim();
+  for (const token of tokens) {
+    if (token.startsWith('!')) {
+      const preset = Q_BANGS[token.slice(1).toLowerCase()];
+      if (!preset) return null; // somebody else's bang
+      type = preset.type;
+      presetQuality = preset.quality;
+      bangSeen = true;
+      continue;
     }
+    if (/^(max|best|h264|\d{2,4}(?:p|kbps)?)$/i.test(token)) {
+      explicitQuality = token.toLowerCase();
+      continue;
+    }
+    rest.push(token);
   }
 
-  const video = normalizeVideoInput(rest);
+  if (options.requireBang && !bangSeen) return null;
+  const video = normalizeVideoInput(rest.join(' '));
+  const quality = explicitQuality ?? presetQuality;
   return video ? { video, type, quality } : null;
+}
+
+/**
+ * Command typed or pasted into the URL field, e.g.
+ * "https://youtu.be/ID !mp3" or "!mp4 1080 https://youtu.be/ID".
+ * Returns null unless a known !bang is present (plain links are just analyzed).
+ */
+export function parseInputCommand(text: string): AutoLink | null {
+  return parseAutoTokens(text, { requireBang: true });
 }
 
 /** Reads auto-start options from a page/share URL. Returns null for ordinary URLs. */
@@ -112,7 +134,7 @@ export function parseAutoLink(href: string): AutoLink | null {
   }
   if (!video) {
     const q = (params.get('q') ?? '').trim();
-    return q ? parseSearchQuery(q) : null;
+    return q ? parseAutoTokens(q) : null;
   }
 
   const typeRaw = (params.get('type') ?? '').trim().toLowerCase();

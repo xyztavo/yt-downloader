@@ -6,7 +6,7 @@ import './style.css';
 
 import type { BrowserFile, YtDlpProgress } from '@project516/yt-dlp-wasm';
 
-import { mp3BitrateFor, mp4IndexFor, parseAutoLink, type AutoLink } from './autostart';
+import { mp3BitrateFor, mp4IndexFor, parseAutoLink, parseInputCommand, type AutoLink } from './autostart';
 import { fetchCover, type CoverImage } from './cover';
 import { CancelledError, UserError, explainError, type ErrorInfo } from './errors';
 import { FfmpegConverter, mp3Args, muxArgs, type ConversionProgress } from './ffmpeg';
@@ -1072,7 +1072,8 @@ window.addEventListener('message', (event) => {
 
 analyzeForm.addEventListener('submit', (event) => {
   event.preventDefault();
-  const auto = parseAutoLink(urlInput.value);
+  // "URL !mp3", "!mp4 1080 URL", or a full share link.
+  const auto = parseInputCommand(urlInput.value) ?? parseAutoLink(urlInput.value);
   if (auto) {
     void runAuto(auto);
     return;
@@ -1095,7 +1096,7 @@ document.addEventListener('paste', (event) => {
   const inField = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
   if (inField && target !== urlInput) return;
 
-  const auto = parseAutoLink(text);
+  const auto = parseInputCommand(text) ?? parseAutoLink(text);
   if (auto) {
     event.preventDefault();
     showUrlError('');

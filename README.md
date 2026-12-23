@@ -51,7 +51,7 @@ src/
   errors.ts      error messages
   util.ts        formatting
   types.ts
-tests/           61 unit tests + real YouTube format fixture
+tests/           65 unit tests + real YouTube format fixture
 scripts/
   copy-assets.mjs
   smoke-node.mjs
@@ -97,7 +97,7 @@ cached by the browser.
 ## Tests
 
 ```bash
-npm test                           # 61 unit tests
+npm test                           # 65 unit tests
 npm run typecheck
 (cd proxy && npm test)             # 12 proxy tests
 npm run smoke:node                 # yt-dlp in Node: list formats
@@ -210,7 +210,9 @@ yt !mp4 max https://youtu.be/VIDEO    MP4 highest option listed
 ```
 
 `!mp3` (aliases `!audio`, `!ytmp3`) and `!mp4` (aliases `!video`, `!ytmp4`, `!ytdl`) are recognized; other
-`!bangs` are left alone. A bare video id works too.
+`!bangs` are left alone. A bare video id works too. The bang and an optional quality token can also come **after**
+the link — `yt https://youtu.be/VIDEO !mp3`, `!mp4 1080 <link>`, `<link> 720 !mp4` — both in the `?q=` value and
+when typed or pasted into the URL field (`URL !mp3` analyzes and downloads MP3 320 right away).
 
 **Unduck:** the hosted `unduck.link` uses a fixed bang list, so you cannot add your own bang there. Either use the
 custom search engine above (same address-bar workflow, no Unduck needed), or run your own Unduck
