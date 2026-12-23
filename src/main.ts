@@ -145,6 +145,21 @@ let resultUrl: string | null = null;
 let cookiesText = '';
 let cookiesSelection = 0;
 
+// Embed mode (hidden iframe in Chartools): the parent window sends
+// {type:'ytdlp:start', requestId, url, format, quality} and receives
+// ytdlp:progress / ytdlp:result / ytdlp:error messages.
+interface EmbedPeer {
+  origin: string;
+  source: Window;
+  requestId: string;
+}
+let embedPeer: EmbedPeer | null = null;
+const EMBED_ORIGINS = ['https://chartools.lunai.monster', 'https://chartools.gustavocluna81.workers.dev'];
+
+function isEmbedOrigin(origin: string): boolean {
+  return EMBED_ORIGINS.includes(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+}
+
 // ---------------------------------------------------------------------------
 // Log
 
@@ -268,6 +283,28 @@ function showToast(message: string): void {
   toastTimer = window.setTimeout(() => {
     toast.hidden = true;
   }, 3000);
+}
+
+// ---------------------------------------------------------------------------
+// Embedded mode messages (Chartools integration)
+
+function postEmbed(message: Record<string, unknown>, transfer: Transferable[] = []): void {
+  if (!embedPeer) return;
+  try {
+    embedPeer.source.postMessage({ ...message, requestId: embedPeer.requestId }, embedPeer.origin, transfer);
+  } catch {
+    /* parent window is gone */
+  }
+}
+
+function postEmbedProgress(phase: 'analyze' | 'download' | 'convert', ratio: number | null): void {
+  if (embedPeer) postEmbed({ type: 'ytdlp:progress', phase, ratio });
+}
+
+function postEmbedError(info: ErrorInfo): void {
+  if (!embedPeer) return;
+  postEmbed({ type: 'ytdlp:error', title: info.title, detail: info.detail });
+  embedPeer = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -458,7 +495,12 @@ async function runAuto(auto: AutoLink): Promise<void> {
   urlInput.value = auto.video;
   showUrlError('');
   const ok = await analyze(auto.video, auto);
-  if (ok) await startDownload();
+  if (ok) {
+    await startDownload();
+    return;
+  }
+  // Validation failures return before analyze() reaches its catch block.
+  if (embedPeer) postEmbedError({ title: 'Invalid link', detail: urlError.textContent || 'Paste a YouTube video link.' });
 }
 
 // ---------------------------------------------------------------------------
@@ -521,6 +563,7 @@ function onDownloadProgress(
     eta ? `${formatEta(eta)} left` : '',
   ].filter(Boolean);
   downloadDetail.textContent = pieces.join(' · ');
+  postEmbedProgress('download', partRatio === null ? null : overall);
 }
 
 function beginConversion(label: string): void {
@@ -528,6 +571,7 @@ function beginConversion(label: string): void {
   convertPercent.textContent = '…';
   convertDetail.textContent = label;
   progressAnnounce.textContent = `${label}.`;
+  postEmbedProgress('convert', 0);
 }
 
 function onConversionProgress(progress: ConversionProgress, label: string): void {
@@ -539,6 +583,7 @@ function onConversionProgress(progress: ConversionProgress, label: string): void
     convertPercent.textContent = formatPercent(progress.ratio);
   }
   convertDetail.textContent = label;
+  postEmbedProgress('convert', progress.ratio);
 }
 
 function elapsedText(milliseconds: number): string {
@@ -552,6 +597,7 @@ function finishConversion(doneLabel: string, startedAt: number): void {
   convertPercent.textContent = '100%';
   convertDetail.textContent = `${doneLabel} in ${elapsedText(performance.now() - startedAt)}`;
   progressAnnounce.textContent = 'Conversion finished. File ready.';
+  postEmbedProgress('convert', 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -623,6 +669,41 @@ function presentResult(data: Uint8Array, plan: DownloadPlan): void {
   }
 }
 
+/** Sends the finished audio (and cover, when present) to the embedding page. */
+function sendEmbedResult(data: Uint8Array, plan: DownloadPlan, info: YtInfo, cover: CoverImage | null): void {
+  const peer = embedPeer;
+  if (!peer) return;
+  embedPeer = null;
+  const fileBuffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+  const transfer: Transferable[] = [fileBuffer];
+  let coverPayload: { ext: string; mime: string; buffer: ArrayBuffer } | null = null;
+  if (cover) {
+    const ext = cover.name.toLowerCase().endsWith('.png') ? 'png' : 'jpg';
+    const buffer = cover.data.buffer.slice(cover.data.byteOffset, cover.data.byteOffset + cover.data.byteLength) as ArrayBuffer;
+    coverPayload = { ext, mime: ext === 'png' ? 'image/png' : 'image/jpeg', buffer };
+    transfer.push(buffer);
+  }
+  try {
+    peer.source.postMessage(
+      {
+        type: 'ytdlp:result',
+        requestId: peer.requestId,
+        file: { name: plan.fileName, mime: plan.mimeType, size: fileBuffer.byteLength, buffer: fileBuffer },
+        meta: {
+          title: info.title ?? info.id,
+          artist: info.channel || info.uploader || '',
+          duration: info.duration ?? null,
+        },
+        cover: coverPayload,
+      },
+      peer.origin,
+      transfer,
+    );
+  } catch (error) {
+    appendLog('app', `Embed result delivery failed: ${String(error)}`);
+  }
+}
+
 function extOf(fileName: string, fallback: string): string {
   const dot = fileName.lastIndexOf('.');
   const ext = dot >= 0 ? fileName.slice(dot + 1).toLowerCase() : '';
@@ -663,6 +744,7 @@ async function analyze(rawUrl: string, auto: AutoLink | null = null): Promise<bo
   setBusy(true);
   engineText.textContent = 'Loading yt-dlp runtime…';
   engineStatus.hidden = false;
+  postEmbedProgress('analyze', 0);
 
   try {
     const ytdlp = await runtime.get(config, cookiesText);
@@ -675,6 +757,7 @@ async function analyze(rawUrl: string, auto: AutoLink | null = null): Promise<bo
       onRetry: (attempt, retries) => {
         engineText.textContent = `Bot check. Retrying (${attempt} of ${retries})…`;
         appendLog('app', `YouTube bot check; retry ${attempt}/${retries}`);
+        postEmbedProgress('analyze', null);
       },
     });
     if (token.canceled) return false;
@@ -711,7 +794,9 @@ async function analyze(rawUrl: string, auto: AutoLink | null = null): Promise<bo
   } catch (error) {
     if (token.canceled) return false;
     phase = 'idle';
-    showError(explainError(error, { proxyUrl: config.url }));
+    const info = explainError(error, { proxyUrl: config.url });
+    showError(info);
+    postEmbedError(info);
     return false;
   } finally {
     if (currentRun === token) {
@@ -828,6 +913,7 @@ async function startDownload(): Promise<void> {
     if (token.canceled) throw new CancelledError();
 
     let output: Uint8Array;
+    let coverForResult: CoverImage | null = null;
 
     if (plan.kind === 'video') {
       if (plan.needsConversion) {
@@ -855,6 +941,7 @@ async function startDownload(): Promise<void> {
         convertPercent.textContent = '—';
         convertDetail.textContent = 'No conversion needed: MP4 already has audio.';
         progressAnnounce.textContent = 'No conversion needed. File ready.';
+        postEmbedProgress('convert', 1);
       }
     } else {
       const audio = parts[0]!;
@@ -870,6 +957,7 @@ async function startDownload(): Promise<void> {
         if (token.canceled) throw new CancelledError();
         if (!cover) appendLog('app', 'Thumbnail unavailable; writing tags without cover.');
       }
+      coverForResult = cover;
       const metadata = plan.embedMetadata
         ? { title: info.title ?? '', artist: info.channel || info.uploader || '', coverName: cover?.name }
         : undefined;
@@ -889,7 +977,8 @@ async function startDownload(): Promise<void> {
 
     if (token.canceled) throw new CancelledError();
     phase = 'ready';
-    presentResult(output, plan);
+    if (embedPeer) sendEmbedResult(output, plan, info, coverForResult);
+    else presentResult(output, plan);
   } catch (error) {
     if (token.canceled || error instanceof CancelledError) return;
     phase = 'ready';
@@ -900,7 +989,9 @@ async function startDownload(): Promise<void> {
       setBar(downloadBar, downloadFill, null, 'error');
       downloadPercent.textContent = 'Failed';
     }
-    showError(explainError(error, { proxyUrl: config.url }));
+    const info = explainError(error, { proxyUrl: config.url });
+    showError(info);
+    postEmbedError(info);
   } finally {
     if (currentRun === token) {
       currentRun = null;
@@ -917,6 +1008,7 @@ function cancelRun(): void {
   if (!token) return;
   token.canceled = true;
   currentRun = null;
+  embedPeer = null;
 
   // terminate() is the only way to stop an in-flight download/conversion.
   if (token.phase === 'convert') converter.terminate();
@@ -932,6 +1024,44 @@ function cancelRun(): void {
 
 // ---------------------------------------------------------------------------
 // Events
+
+// Embedded in Chartools: accept jobs from the parent window. Only the
+// Chartools origins (and localhost during development) are trusted.
+window.addEventListener('message', (event) => {
+  if (!isEmbedOrigin(event.origin) || !event.source) return;
+  const data = event.data as
+    | { type?: unknown; requestId?: unknown; url?: unknown; format?: unknown; quality?: unknown }
+    | null;
+  if (!data || typeof data !== 'object') return;
+
+  if (data.type === 'ytdlp:start') {
+    const requestId = typeof data.requestId === 'string' ? data.requestId : '';
+    const videoUrl = typeof data.url === 'string' ? data.url.trim() : '';
+    if (!requestId || !videoUrl) return;
+    if (busy) {
+      (event.source as Window).postMessage(
+        { type: 'ytdlp:error', requestId, title: 'Busy', detail: 'The downloader is busy. Try again in a moment.' },
+        event.origin,
+      );
+      return;
+    }
+    const format = data.format === 'mp4' || data.format === 'video' ? 'mp4' : 'mp3';
+    const quality = typeof data.quality === 'string' ? data.quality.trim() : '';
+    const link = `https://embed.invalid/?url=${encodeURIComponent(videoUrl)}&type=${format}${quality ? `&quality=${encodeURIComponent(quality)}` : ''}`;
+    const auto = parseAutoLink(link);
+    if (!auto) {
+      (event.source as Window).postMessage(
+        { type: 'ytdlp:error', requestId, title: 'Invalid link', detail: 'Paste a YouTube video link.' },
+        event.origin,
+      );
+      return;
+    }
+    embedPeer = { origin: event.origin, source: event.source as Window, requestId };
+    void runAuto(auto);
+  } else if (data.type === 'ytdlp:cancel') {
+    if (embedPeer && data.requestId === embedPeer.requestId) cancelRun();
+  }
+});
 
 analyzeForm.addEventListener('submit', (event) => {
   event.preventDefault();
@@ -1101,8 +1231,28 @@ resetProgress();
 clearResult();
 refreshControls();
 
+const embedMode = new URLSearchParams(location.search).has('embed');
+
+// Embedded in an iframe: tell the parent (Chartools) that the message
+// listener is ready. The parent then sends ytdlp:start with the video URL.
+if (embedMode && window.parent !== window) {
+  let parentOrigin = '';
+  try {
+    if (document.referrer) parentOrigin = new URL(document.referrer).origin;
+  } catch {
+    /* invalid referrer */
+  }
+  if (!parentOrigin) {
+    const ancestors = (location as Location & { ancestorOrigins?: DOMStringList }).ancestorOrigins;
+    parentOrigin = ancestors?.[0] ?? '';
+  }
+  if (parentOrigin && isEmbedOrigin(parentOrigin)) {
+    window.parent.postMessage({ type: 'ytdlp:ready' }, parentOrigin);
+  }
+}
+
 // Share link on page load: /?url=...&type=mp3&quality=max (or ?v=ID...).
-const initialAuto = parseAutoLink(location.href);
+const initialAuto = embedMode ? null : parseAutoLink(location.href);
 if (initialAuto) {
   // Consume the query once so a refresh does not start another download.
   try {

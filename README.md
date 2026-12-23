@@ -212,6 +212,15 @@ custom search engine above (same address-bar workflow, no Unduck needed), or run
 
 Unduck leaves `/` unencoded when substituting `{{{s}}}` (`https%3A//youtu.be/ID`); the app parses that form too.
 
+### Embedding (Chartools)
+
+`?embed=1` is used by the Chartools project (`/Projects/mania-bridge`). Inside an iframe the page posts
+`{type:'ytdlp:ready'}` to the parent (only `chartools.lunai.monster`, `chartools.gustavocluna81.workers.dev` and
+localhost origins are accepted), then handles `{type:'ytdlp:start', requestId, url, format:'mp3'|'mp4', quality}` and
+answers with `ytdlp:progress`, `ytdlp:result` (audio bytes, title/artist, cover art; buffers are transferred) or
+`ytdlp:error`. `{type:'ytdlp:cancel', requestId}` cancels the job. In embed mode nothing is auto-saved and no download
+link is clicked: the embedding page receives the file directly and removes the iframe when done.
+
 ## Bot check
 
 YouTube sometimes answers requests from Cloudflare Workers with "Sign in to confirm you're not a bot", because
