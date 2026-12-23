@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { UserError, explainError, isTransientBotCheck } from '../src/errors';
+import { UserError, explainError, isRetryableDownloadError, isTransientBotCheck } from '../src/errors';
 
 describe('explainError', () => {
   it('passes through validation errors', () => {
@@ -115,7 +115,16 @@ describe('isTransientBotCheck', () => {
   it('recognizes errors worth retrying', () => {
     expect(isTransientBotCheck(new Error('Sign in to confirm you’re not a bot'))).toBe(true);
     expect(isTransientBotCheck(new Error('HTTP Error 429: Too Many Requests'))).toBe(true);
+    expect(isTransientBotCheck(new Error('ERROR: unable to download video data: HTTP Error 403: Forbidden'))).toBe(true);
     expect(isTransientBotCheck(new Error('Video unavailable'))).toBe(false);
+  });
+});
+
+describe('isRetryableDownloadError', () => {
+  it('recognizes 403 and bot-check download failures', () => {
+    expect(isRetryableDownloadError(new Error('ERROR: unable to download video data: HTTP Error 403: Forbidden'))).toBe(true);
+    expect(isRetryableDownloadError(new Error('HTTP Error 503: Service Unavailable'))).toBe(true);
+    expect(isRetryableDownloadError(new Error('Requested format is not available'))).toBe(false);
   });
 });
 

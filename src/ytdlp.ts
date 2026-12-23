@@ -10,7 +10,7 @@ import {
   type YtDlpProgress,
 } from '@project516/yt-dlp-wasm';
 
-import { CancelledError, UserError, isTransientBotCheck } from './errors';
+import { CancelledError, UserError, isRetryableDownloadError, isTransientBotCheck } from './errors';
 import type { ProxyConfig, YtInfo } from './types';
 
 /** URL de um arquivo gerado em public/ (funciona com base relativa). */
@@ -168,12 +168,19 @@ export async function extractInfoWithRetry(ytdlp: YtDlp, url: string, options: E
 export interface DownloadOptions {
   isCancelled: () => boolean;
   onProgress?: (event: YtDlpProgress) => void;
+  retries?: number;
+  /** Called before retrying with a fresh extraction (1 = first retry). */
+  onRetry?: (attempt: number, retries: number) => void;
 }
 
 /**
  * Baixa UM formato (um arquivo). Não pede merge nem postprocessamento ao
  * yt-dlp: juntar vídeo + áudio e converter para MP3 é papel do nosso
  * ffmpeg.wasm, com barra de progresso própria.
+ *
+ * O primeiro try reaproveita o info já analisado. Se o googlevideo responder
+ * 403 (URL expirada ou presa ao IP do proxy) ou houver bot check/429, tenta de
+ * novo passando a URL do vídeo: o yt-dlp extrai URLs novas e baixa na hora.
  */
 export async function downloadFormat(
   ytdlp: YtDlp,
@@ -181,23 +188,36 @@ export async function downloadFormat(
   formatId: string,
   options: DownloadOptions,
 ): Promise<BrowserFile> {
-  const files = await ytdlp.download(
-    info as unknown as Record<string, unknown>,
-    {
-      format: formatId,
-      noplaylist: true,
-      fixup: 'never',
-      outtmpl: '%(title).120B [%(id)s].%(ext)s',
-    },
-    { onProgress: (event) => options.onProgress?.(event) },
-  );
-  if (options.isCancelled()) throw new CancelledError();
-  const file = files[0];
-  if (!file || !('data' in file)) {
-    throw new UserError(
-      'No file produced',
-      `yt-dlp produced no file for format ${formatId}. Analyze the link again or pick another quality.`,
-    );
+  const retries = options.retries ?? 2;
+  const videoUrl = info.webpage_url || `https://www.youtube.com/watch?v=${info.id}`;
+
+  for (let attempt = 1; ; attempt++) {
+    if (options.isCancelled()) throw new CancelledError();
+    try {
+      const files = await ytdlp.download(
+        (attempt === 1 ? info : videoUrl) as unknown as string | Record<string, unknown>,
+        {
+          format: formatId,
+          noplaylist: true,
+          fixup: 'never',
+          outtmpl: '%(title).120B [%(id)s].%(ext)s',
+        },
+        { onProgress: (event) => options.onProgress?.(event) },
+      );
+      if (options.isCancelled()) throw new CancelledError();
+      const file = files[0];
+      if (!file || !('data' in file)) {
+        throw new UserError(
+          'No file produced',
+          `yt-dlp produced no file for format ${formatId}. Analyze the link again or pick another quality.`,
+        );
+      }
+      return file;
+    } catch (error) {
+      if (options.isCancelled()) throw new CancelledError();
+      if (attempt > retries || !isRetryableDownloadError(error)) throw error;
+      options.onRetry?.(attempt, retries);
+      await sleep(1500 * attempt, options.isCancelled);
+    }
   }
-  return file;
 }

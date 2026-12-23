@@ -910,6 +910,11 @@ async function startDownload(): Promise<void> {
 
       const file = await downloadFormat(ytdlp, info, plan.formatIds[index]!, {
         isCancelled: () => token.canceled,
+        onRetry: (attempt, retries) => {
+          appendLog('app', `Download refused (403/bot check); retrying with a fresh extraction (${attempt}/${retries})`);
+          downloadDetail.textContent = `Retrying with a fresh extraction (${attempt}/${retries})…`;
+          postEmbedProgress('download', null);
+        },
         onProgress: (event) => {
           if (token.canceled || token.phase !== 'download') return;
           if (event.type !== 'download') return;

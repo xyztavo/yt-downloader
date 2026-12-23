@@ -205,8 +205,15 @@ export function explainError(
   return { title: 'Download failed', detail: raw };
 }
 
-/** Errors worth retrying (flagged datacenter IPs). */
+/** Errors worth retrying (flagged datacenter IPs, bot check, stale 403 URLs). */
 export function isTransientBotCheck(error: unknown): boolean {
   const raw = String((error as { message?: unknown })?.message ?? error ?? '');
-  return /sign in to confirm[^.]{0,25}not a bot|not a bot|HTTP Error 429/i.test(raw);
+  return /sign in to confirm[^.]{0,25}not a bot|not a bot|HTTP Error 429|Too Many Requests|HTTP Error 403|Forbidden/i.test(
+    raw,
+  );
+}
+
+/** Download-stage errors worth retrying with a freshly extracted URL. */
+export function isRetryableDownloadError(error: unknown): boolean {
+  return isTransientBotCheck(error) || /unable to download video data|HTTP Error 5\d\d/i.test(String((error as { message?: unknown })?.message ?? error ?? ''));
 }
