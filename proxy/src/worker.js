@@ -176,6 +176,8 @@ export default {
         method: request.method,
         headers,
         body: hasBody ? request.body : undefined,
+        // Required by Node's fetch for streamed bodies; ignored by Workers.
+        duplex: 'half',
         redirect: 'manual',
         signal: controller.signal,
       });
