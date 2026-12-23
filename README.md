@@ -185,7 +185,8 @@ https://USERNAME.github.io/yt-downloader/?v=VIDEO_ID&type=mp3&quality=320
 ```
 
 - `url` or `link`: YouTube URL, `youtu.be/...`, or a bare video id; `v=VIDEO_ID` also works on the app URL.
-- `type`: `mp3` (or `audio`) or `mp4` (also the default when `type` is missing).
+- `type`: `mp3` (or `audio`) or `mp4`. Without `type`, `quality` or a bang the link is only analyzed — the download
+  never starts by itself; the page waits for you to pick MP4/MP3 (the format tabs default to MP4). 
 - `quality` (alias `q`):
   - MP3: `128`, `192`, `320`, or `max` (320). Default `192`.
   - MP4: `max` (highest option listed, e.g. 2160p AV1), `h264` (best H.264), or a height such as `1080` / `720`
@@ -202,11 +203,11 @@ Search engines → Add; Firefox: Settings → Search → Add). Use `https://USER
 keyword such as `yt`, then type in the address bar:
 
 ```
-yt https://youtu.be/VIDEO             MP4, default H.264 pick
-yt !mp3 https://youtu.be/VIDEO        MP3 320
-yt !mp3 192 https://youtu.be/VIDEO    MP3 192
-yt !mp4 1080 https://youtu.be/VIDEO   MP4 1080
-yt !mp4 max https://youtu.be/VIDEO    MP4 highest option listed
+yt https://youtu.be/VIDEO             analyze only; pick MP4 or MP3 on the page
+yt !mp3 https://youtu.be/VIDEO        MP3 320, starts right away
+yt !mp3 192 https://youtu.be/VIDEO    MP3 192, starts right away
+yt !mp4 1080 https://youtu.be/VIDEO   MP4 1080, starts right away
+yt !mp4 max https://youtu.be/VIDEO    MP4 highest option listed, starts right away
 ```
 
 `!mp3` (aliases `!audio`, `!ytmp3`) and `!mp4` (aliases `!video`, `!ytmp4`, `!ytdl`) are recognized; other

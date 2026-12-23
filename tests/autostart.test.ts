@@ -50,11 +50,18 @@ describe('parseAutoLink', () => {
     expect(parseAutoLink('?url=youtu.be/jNQXAC9IVRw&type=mp3')?.video).toBe('https://youtu.be/jNQXAC9IVRw');
   });
 
-  it('defaults to mp4 and no quality when options are missing', () => {
+  it('treats a bare ?url= as analyze-only and defaults to mp4', () => {
     expect(parseAutoLink('https://site.example/?url=https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw')).toEqual({
       video: 'https://youtu.be/jNQXAC9IVRw',
       type: 'mp4',
       quality: null,
+      start: false,
+    });
+    expect(parseAutoLink('https://site.example/?v=jNQXAC9IVRw')).toEqual({
+      video: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      type: 'mp4',
+      quality: null,
+      start: false,
     });
     expect(parseAutoLink('?url=jNQXAC9IVRw&type=banana&quality=')).toEqual({
       video: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
@@ -74,11 +81,12 @@ describe('parseAutoLink', () => {
 });
 
 describe('q= (custom search engine) links', () => {
-  it('accepts a plain link and defaults to MP4', () => {
+  it('only analyzes a plain q= link (defaults to MP4, no auto-download)', () => {
     expect(parseAutoLink('https://site.example/?q=https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw')).toEqual({
       video: 'https://youtu.be/jNQXAC9IVRw',
       type: 'mp4',
       quality: null,
+      start: false,
     });
   });
 

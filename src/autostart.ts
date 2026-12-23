@@ -19,6 +19,11 @@ export interface AutoLink {
   video: string;
   type: AutoType;
   quality: string | null;
+  /**
+   * false → only analyze and let the user choose. Omitted (true) → start the
+   * download right away (a !bang or explicit type/quality was given).
+   */
+  start?: boolean;
 }
 
 const VIDEO_ID = /^[A-Za-z0-9_-]{6,20}$/;
@@ -94,8 +99,10 @@ function parseAutoTokens(
 
   if (options.requireBang && !bangSeen) return null;
   const video = normalizeVideoInput(rest.join(' '));
+  if (!video) return null;
   const quality = explicitQuality ?? presetQuality;
-  return video ? { video, type, quality } : null;
+  // A plain link (no bang, no quality token) only analyzes.
+  return bangSeen || explicitQuality !== null ? { video, type, quality } : { video, type, quality, start: false };
 }
 
 /**
@@ -140,7 +147,10 @@ export function parseAutoLink(href: string): AutoLink | null {
   const typeRaw = (params.get('type') ?? '').trim().toLowerCase();
   const type: AutoType = typeRaw === 'mp3' || typeRaw === 'audio' ? 'mp3' : 'mp4';
   const qualityRaw = (params.get('quality') ?? params.get('q') ?? '').trim().toLowerCase();
-  return { video, type, quality: qualityRaw || null };
+  const quality = qualityRaw || null;
+  // Without an explicit type/quality the link only analyzes; the user picks the format.
+  const explicit = params.has('type') || params.has('quality') || params.has('q');
+  return explicit ? { video, type, quality } : { video, type, quality, start: false };
 }
 
 /** Maps a quality value to an MP3 bitrate. Unknown or missing values fall back to 192. */

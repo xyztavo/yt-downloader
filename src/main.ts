@@ -501,12 +501,13 @@ async function runAuto(auto: AutoLink): Promise<void> {
   urlInput.value = auto.video;
   showUrlError('');
   const ok = await analyze(auto.video, auto);
-  if (ok) {
-    await startDownload();
+  if (!ok) {
+    // Validation failures return before analyze() reaches its catch block.
+    if (embedPeer) postEmbedError({ title: 'Invalid link', detail: urlError.textContent || 'Paste a YouTube video link.' });
     return;
   }
-  // Validation failures return before analyze() reaches its catch block.
-  if (embedPeer) postEmbedError({ title: 'Invalid link', detail: urlError.textContent || 'Paste a YouTube video link.' });
+  // A plain link only analyzes; auto-download needs a !bang or explicit type/quality.
+  if (auto.start !== false) await startDownload();
 }
 
 // ---------------------------------------------------------------------------
