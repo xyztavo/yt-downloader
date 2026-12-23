@@ -51,7 +51,7 @@ src/
   errors.ts      error messages
   util.ts        formatting
   types.ts
-tests/           53 unit tests + real YouTube format fixture
+tests/           58 unit tests + real YouTube format fixture
 scripts/
   copy-assets.mjs
   smoke-node.mjs
@@ -96,7 +96,7 @@ cached by the browser.
 ## Tests
 
 ```bash
-npm test                           # 53 unit tests
+npm test                           # 58 unit tests
 npm run typecheck
 (cd proxy && npm test)             # 12 proxy tests
 npm run smoke:node                 # yt-dlp in Node: list formats
@@ -181,6 +181,36 @@ https://USERNAME.github.io/yt-downloader/?v=VIDEO_ID&type=mp3&quality=320
   works as an auto-start link too; a plain YouTube URL only analyzes.
 - The query string is removed from the address bar after it is read, so refreshing does not download again.
 - Large files (≥ 150 MB) still pause at the confirmation dialog.
+
+### As a browser search engine (bang-style)
+
+The app also accepts `?q=`, so it can be registered directly as a custom search engine (Chrome/Edge: Settings →
+Search engines → Add; Firefox: Settings → Search → Add). Use `https://USERNAME.github.io/yt-downloader/?q=%s` with a
+keyword such as `yt`, then type in the address bar:
+
+```
+yt https://youtu.be/VIDEO             MP4, default H.264 pick
+yt !mp3 https://youtu.be/VIDEO        MP3 320
+yt !mp3 192 https://youtu.be/VIDEO    MP3 192
+yt !mp4 1080 https://youtu.be/VIDEO   MP4 1080
+yt !mp4 max https://youtu.be/VIDEO    MP4 highest option listed
+```
+
+`!mp3` (aliases `!audio`, `!ytmp3`) and `!mp4` (aliases `!video`, `!ytmp4`, `!ytdl`) are recognized; other
+`!bangs` are left alone. A bare video id works too.
+
+**Unduck:** the hosted `unduck.link` uses a fixed bang list, so you cannot add your own bang there. Either use the
+custom search engine above (same address-bar workflow, no Unduck needed), or run your own Unduck
+(`T3-Content/unduck`) and add custom bangs in `scripts/custom-bangs.json`:
+
+```json
+[
+  { "t": "ytmp3", "d": "xyztavo.github.io", "u": "https://xyztavo.github.io/yt-downloader/?url={{{s}}}&type=mp3&quality=max" },
+  { "t": "ytmp4", "d": "xyztavo.github.io", "u": "https://xyztavo.github.io/yt-downloader/?url={{{s}}}&type=mp4&quality=max" }
+]
+```
+
+Unduck leaves `/` unencoded when substituting `{{{s}}}` (`https%3A//youtu.be/ID`); the app parses that form too.
 
 ## Bot check
 

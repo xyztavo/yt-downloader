@@ -27,6 +27,12 @@ describe('parseAutoLink', () => {
     ).toEqual({ video: 'https://www.youtube.com/watch?v=jNQXAC9IVRw', type: 'mp4', quality: '1080' });
   });
 
+  it('accepts unduck-style URLs where only slashes stay unencoded', () => {
+    expect(
+      parseAutoLink('https://site.example/?url=https%3A//youtu.be/jNQXAC9IVRw&type=mp3&quality=max'),
+    ).toEqual({ video: 'https://youtu.be/jNQXAC9IVRw', type: 'mp3', quality: 'max' });
+  });
+
   it('accepts v=VIDEO_ID on the app URL and explicit options on a YouTube URL', () => {
     expect(parseAutoLink('https://site.example/?v=jNQXAC9IVRw&type=audio&quality=320')).toEqual({
       video: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
@@ -64,6 +70,54 @@ describe('parseAutoLink', () => {
     expect(parseAutoLink('https://site.example/')).toBeNull();
     expect(parseAutoLink('')).toBeNull();
     expect(parseAutoLink('?v=bad id')).toBeNull();
+  });
+});
+
+describe('q= (custom search engine) links', () => {
+  it('accepts a plain link and defaults to MP4', () => {
+    expect(parseAutoLink('https://site.example/?q=https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw')).toEqual({
+      video: 'https://youtu.be/jNQXAC9IVRw',
+      type: 'mp4',
+      quality: null,
+    });
+  });
+
+  it('supports !mp3 / !mp4 bangs with max quality', () => {
+    expect(parseAutoLink('https://site.example/?q=!mp3+https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw')).toEqual({
+      video: 'https://youtu.be/jNQXAC9IVRw',
+      type: 'mp3',
+      quality: 'max',
+    });
+    expect(parseAutoLink('?q=!ytmp4+https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DjNQXAC9IVRw')).toEqual({
+      video: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      type: 'mp4',
+      quality: null,
+    });
+  });
+
+  it('accepts an optional quality token before the link', () => {
+    expect(parseAutoLink('?q=!mp3+192+https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw')).toEqual({
+      video: 'https://youtu.be/jNQXAC9IVRw',
+      type: 'mp3',
+      quality: '192',
+    });
+    expect(parseAutoLink('?q=!mp4+1080+https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw')).toEqual({
+      video: 'https://youtu.be/jNQXAC9IVRw',
+      type: 'mp4',
+      quality: '1080',
+    });
+    expect(parseAutoLink('?q=!mp3+320+jNQXAC9IVRw')).toEqual({
+      video: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      type: 'mp3',
+      quality: '320',
+    });
+  });
+
+  it('ignores unknown bangs and queries without a video link', () => {
+    expect(parseAutoLink('?q=!g+https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw')).toBeNull();
+    expect(parseAutoLink('?q=some+random+search')).toBeNull();
+    expect(parseAutoLink('?q=!mp3')).toBeNull();
+    expect(parseAutoLink('?q=')).toBeNull();
   });
 });
 

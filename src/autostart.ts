@@ -30,6 +30,61 @@ function isYouTubeHost(hostname: string): boolean {
   );
 }
 
+// Search-engine style (?q=...), used when the site itself is added as a custom
+// search engine in the browser:
+//   ?q=https://youtu.be/VIDEO           → MP4 (default pick)
+//   ?q=!mp3 https://youtu.be/VIDEO      → MP3 320
+//   ?q=!mp3 192 https://youtu.be/VIDEO  → MP3 192
+//   ?q=!mp4 1080 https://youtu.be/VIDEO → MP4 1080
+//   ?q=!mp4 max https://youtu.be/VIDEO  → MP4 highest listed
+const Q_BANGS: Record<string, { type: AutoType; quality: string | null }> = {
+  mp3: { type: 'mp3', quality: 'max' },
+  audio: { type: 'mp3', quality: 'max' },
+  ytmp3: { type: 'mp3', quality: 'max' },
+  mp4: { type: 'mp4', quality: null },
+  video: { type: 'mp4', quality: null },
+  ytmp4: { type: 'mp4', quality: null },
+  ytdl: { type: 'mp4', quality: null },
+};
+
+function normalizeVideoInput(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return null;
+  if (VIDEO_ID.test(value)) return `https://www.youtube.com/watch?v=${value}`;
+  if (/^https?:\/\//i.test(value)) return value;
+  if (/^(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test(value)) return `https://${value}`;
+  return null;
+}
+
+function parseSearchQuery(q: string): AutoLink | null {
+  let rest = q.trim();
+  if (!rest) return null;
+
+  let type: AutoType = 'mp4';
+  let quality: string | null = null;
+  const bang = /^!([a-z0-9]+)(?:\s+([\s\S]*))?$/i.exec(rest);
+  if (bang) {
+    const preset = Q_BANGS[bang[1].toLowerCase()];
+    if (!preset) return null; // somebody else's bang
+    type = preset.type;
+    quality = preset.quality;
+    rest = (bang[2] ?? '').trim();
+  }
+
+  // Optional quality token before the link: "!mp3 192 <link>", "!mp4 1080 <link>".
+  const withQuality = /^(max|best|h264|\d{2,4}(?:p|kbps)?)\s+([\s\S]+)$/i.exec(rest);
+  if (withQuality) {
+    const candidate = normalizeVideoInput(withQuality[2]);
+    if (candidate) {
+      quality = withQuality[1].toLowerCase();
+      rest = withQuality[2].trim();
+    }
+  }
+
+  const video = normalizeVideoInput(rest);
+  return video ? { video, type, quality } : null;
+}
+
 /** Reads auto-start options from a page/share URL. Returns null for ordinary URLs. */
 export function parseAutoLink(href: string): AutoLink | null {
   let url: URL;
@@ -55,7 +110,10 @@ export function parseAutoLink(href: string): AutoLink | null {
       video = `https://www.youtube.com/watch?v=${id}`;
     }
   }
-  if (!video) return null;
+  if (!video) {
+    const q = (params.get('q') ?? '').trim();
+    return q ? parseSearchQuery(q) : null;
+  }
 
   const typeRaw = (params.get('type') ?? '').trim().toLowerCase();
   const type: AutoType = typeRaw === 'mp3' || typeRaw === 'audio' ? 'mp3' : 'mp4';
