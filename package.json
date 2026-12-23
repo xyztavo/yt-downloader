@@ -1,0 +1,32 @@
+{
+  "name": "yt-downloader",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Downloader pessoal de vídeos do YouTube (MP4) e áudio (MP3) que roda inteiramente no navegador",
+  "scripts": {
+    "prepare:assets": "node scripts/copy-assets.mjs",
+    "predev": "npm run prepare:assets",
+    "dev": "vite",
+    "prebuild": "npm run prepare:assets",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "smoke:node": "node scripts/smoke-node.mjs"
+  },
+  "dependencies": {
+    "@ffmpeg/core": "0.13.0",
+    "@ffmpeg/ffmpeg": "0.13.0",
+    "@project516/yt-dlp-wasm": "0.9.2"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2",
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=25"
+  }
+}

@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="description" content="Download YouTube videos as MP4 or audio as MP3 in the browser." />
+    <title>yt</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230a0a0b'/%3E%3Cpath d='M16 7v14m-5-5 5 5 5-5' fill='none' stroke='%23fff' stroke-width='2'/%3E%3C/svg%3E"
+    />
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <main>
+      <header class="top">
+        <span class="mark">yt</span>
+        <span class="muted">mp4 / mp3</span>
+      </header>
+
+      <form id="analyze-form" novalidate>
+        <label class="sr-only" for="url">Video URL</label>
+        <input
+          id="url"
+          name="url"
+          type="url"
+          inputmode="url"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          placeholder="https://www.youtube.com/watch?v=..."
+          required
+        />
+        <button type="submit" id="analyze" class="btn btn-primary">Analyze</button>
+        <button type="button" id="cancel-analyze" class="btn" hidden>Cancel</button>
+      </form>
+      <p id="url-error" class="error-line" role="alert" hidden></p>
+
+      <p id="engine-status" class="status" role="status" aria-live="polite" hidden>
+        <span class="spinner" aria-hidden="true"></span><span id="engine-text"></span>
+      </p>
+
+      <div id="error-box" class="error-block" role="alert" hidden>
+        <p id="error-title"></p>
+        <p id="error-detail"></p>
+        <button type="button" id="show-log" class="link" hidden>Log</button>
+      </div>
+
+      <section id="media-card" class="media" hidden>
+        <div class="thumb-wrap">
+          <img id="thumb" alt="" width="240" height="135" referrerpolicy="no-referrer" hidden />
+          <div id="thumb-fallback" aria-hidden="true"></div>
+        </div>
+        <div class="media-text">
+          <h1 id="media-title"></h1>
+          <p id="media-meta" class="muted"></p>
+        </div>
+      </section>
+
+      <section id="options-card" hidden>
+        <div class="tabs" role="tablist" aria-label="Output format">
+          <button type="button" role="tab" id="tab-video" class="tab" data-kind="video" aria-controls="panel-video" aria-selected="true">
+            MP4
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-audio"
+            class="tab"
+            data-kind="audio"
+            aria-controls="panel-audio"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            MP3
+          </button>
+        </div>
+
+        <div id="panel-video" role="tabpanel" aria-labelledby="tab-video" class="panel">
+          <label for="quality" class="label">Quality</label>
+          <select id="quality"></select>
+          <p id="video-detail" class="detail"></p>
+          <p id="video-warning" class="warn" hidden></p>
+        </div>
+
+        <div id="panel-audio" role="tabpanel" aria-labelledby="tab-audio" class="panel" hidden>
+          <label for="bitrate" class="label">Bitrate</label>
+          <select id="bitrate">
+            <option value="128">128 kbps</option>
+            <option value="192" selected>192 kbps</option>
+            <option value="320">320 kbps</option>
+          </select>
+          <p id="audio-detail" class="detail"></p>
+          <p id="audio-warning" class="warn" hidden></p>
+        </div>
+
+        <div class="actions">
+          <button type="button" id="download" class="btn btn-primary" disabled>Download</button>
+          <button type="button" id="cancel" class="btn" hidden>Cancel</button>
+        </div>
+        <p class="hint">Processed in memory. Large files may fail.</p>
+      </section>
+
+      <section id="progress-card" hidden>
+        <div class="progress-head">
+          <span class="label">Progress</span>
+          <button type="button" id="cancel-progress" class="link" hidden>Cancel</button>
+        </div>
+        <div class="step">
+          <div class="step-head"><span>Download</span><span id="download-percent" class="muted"></span></div>
+          <div
+            class="bar"
+            id="download-bar"
+            role="progressbar"
+            aria-label="Download progress"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <span id="download-fill"></span>
+          </div>
+          <p id="download-detail" class="detail"></p>
+        </div>
+        <div class="step">
+          <div class="step-head"><span>Convert</span><span id="convert-percent" class="muted"></span></div>
+          <div
+            class="bar"
+            id="convert-bar"
+            role="progressbar"
+            aria-label="Conversion progress"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <span id="convert-fill"></span>
+          </div>
+          <p id="convert-detail" class="detail"></p>
+        </div>
+        <p class="sr-only" id="progress-announce" aria-live="polite"></p>
+      </section>
+
+      <section id="result-card" class="result" hidden>
+        <div>
+          <p id="result-name"></p>
+          <p id="result-meta" class="muted"></p>
+        </div>
+        <a id="result-link" class="link" download>Save again</a>
+      </section>
+
+      <p id="canceled-box" class="muted note" role="status" hidden>Canceled.</p>
+
+      <details id="log-panel" class="fold">
+        <summary>Log</summary>
+        <button type="button" id="copy-log" class="link">Copy</button>
+        <pre id="log" class="log" tabindex="0"></pre>
+      </details>
+
+      <details id="settings-panel" class="fold">
+        <summary>Proxy</summary>
+        <div class="field">
+          <label for="proxy-url" class="label">URL</label>
+          <input id="proxy-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://…workers.dev/" />
+        </div>
+        <div class="field">
+          <label for="proxy-key" class="label">Key</label>
+          <input id="proxy-key" type="password" autocomplete="off" spellcheck="false" placeholder="ACCESS_KEY" />
+        </div>
+        <p id="proxy-error" class="error-line" role="alert" hidden></p>
+        <div class="actions">
+          <button type="button" id="save-proxy" class="btn">Save</button>
+          <button type="button" id="reset-proxy" class="link">Reset</button>
+        </div>
+      </details>
+
+      <footer class="foot">Personal use only.</footer>
+    </main>
+
+    <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-detail">
+      <form method="dialog">
+        <h2 id="confirm-title">Large file</h2>
+        <p id="confirm-detail"></p>
+        <ul id="confirm-list"></ul>
+        <p class="hint">If it fails, close other tabs and try a lower quality or MP3.</p>
+        <div class="actions">
+          <button type="submit" value="cancel" class="btn">Cancel</button>
+          <button type="submit" value="confirm" id="confirm-ok" class="btn btn-primary">Continue</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div id="toast" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>

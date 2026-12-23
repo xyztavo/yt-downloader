@@ -1,0 +1,991 @@
+// UI flow: analyze → download → convert → save.
+// No processing happens on a server: yt-dlp (Pyodide) and ffmpeg.wasm run in
+// Web Workers in the browser; only YouTube requests go through the proxy.
+
+import './style.css';
+
+import type { BrowserFile, YtDlpProgress } from '@project516/yt-dlp-wasm';
+
+import { CancelledError, UserError, explainError, type ErrorInfo } from './errors';
+import { FfmpegConverter, mp3Args, muxArgs, type ConversionProgress } from './ffmpeg';
+import {
+  MP3_BITRATES,
+  audioCodecLabel,
+  buildMp3Plan,
+  buildMp4Plan,
+  formatBitrateKbps,
+  pickMp3Source,
+  pickMp4Options,
+  type DownloadPlan,
+  type Mp3Bitrate,
+} from './formats';
+import type { Mp3Source, Mp4Option, ProxyConfig, YtInfo } from './types';
+import { cleanLogLine, formatBytes, formatDuration, formatEta, formatPercent } from './util';
+import { YtDlpRuntime, downloadFormat, extractInfoWithRetry, proxyUrlProblem } from './ytdlp';
+
+// ---------------------------------------------------------------------------
+// Elements
+
+function $<T extends HTMLElement = HTMLElement>(id: string): T {
+  const element = document.getElementById(id);
+  if (!element) throw new Error(`Missing element #${id}.`);
+  return element as T;
+}
+
+const urlInput = $<HTMLInputElement>('url');
+const urlError = $('url-error');
+const analyzeForm = $<HTMLFormElement>('analyze-form');
+const analyzeBtn = $<HTMLButtonElement>('analyze');
+const cancelAnalyzeBtn = $<HTMLButtonElement>('cancel-analyze');
+const engineStatus = $('engine-status');
+const engineText = $('engine-text');
+
+const errorBox = $('error-box');
+const errorTitle = $('error-title');
+const errorDetail = $('error-detail');
+const showLogBtn = $<HTMLButtonElement>('show-log');
+
+const mediaCard = $('media-card');
+const thumb = $<HTMLImageElement>('thumb');
+const mediaTitle = $('media-title');
+const mediaMeta = $('media-meta');
+
+const optionsCard = $('options-card');
+const tabVideo = $<HTMLButtonElement>('tab-video');
+const tabAudio = $<HTMLButtonElement>('tab-audio');
+const panelVideo = $('panel-video');
+const panelAudio = $('panel-audio');
+const qualitySelect = $<HTMLSelectElement>('quality');
+const videoDetail = $('video-detail');
+const videoWarning = $('video-warning');
+const bitrateSelect = $<HTMLSelectElement>('bitrate');
+const audioDetail = $('audio-detail');
+const audioWarning = $('audio-warning');
+const downloadBtn = $<HTMLButtonElement>('download');
+const cancelBtn = $<HTMLButtonElement>('cancel');
+
+const progressCard = $('progress-card');
+const cancelProgressBtn = $<HTMLButtonElement>('cancel-progress');
+const downloadBar = $('download-bar');
+const downloadFill = $('download-fill');
+const downloadPercent = $('download-percent');
+const downloadDetail = $('download-detail');
+const convertBar = $('convert-bar');
+const convertFill = $('convert-fill');
+const convertPercent = $('convert-percent');
+const convertDetail = $('convert-detail');
+const progressAnnounce = $('progress-announce');
+
+const resultCard = $('result-card');
+const resultName = $('result-name');
+const resultMeta = $('result-meta');
+const resultLink = $<HTMLAnchorElement>('result-link');
+const canceledBox = $('canceled-box');
+
+const logPanel = $<HTMLDetailsElement>('log-panel');
+const logEl = $('log');
+const copyLogBtn = $<HTMLButtonElement>('copy-log');
+
+const settingsPanel = $<HTMLDetailsElement>('settings-panel');
+const proxyUrlInput = $<HTMLInputElement>('proxy-url');
+const proxyKeyInput = $<HTMLInputElement>('proxy-key');
+const proxyError = $('proxy-error');
+const saveProxyBtn = $<HTMLButtonElement>('save-proxy');
+const resetProxyBtn = $<HTMLButtonElement>('reset-proxy');
+
+const confirmDialog = $<HTMLDialogElement>('confirm-dialog');
+const confirmDetail = $('confirm-detail');
+const confirmList = $('confirm-list');
+const confirmOk = $<HTMLButtonElement>('confirm-ok');
+const toast = $('toast');
+
+// ---------------------------------------------------------------------------
+// State
+
+type Phase = 'idle' | 'analyzing' | 'ready' | 'downloading' | 'converting';
+type RunPhase = 'analyze' | 'download' | 'convert';
+type Kind = 'video' | 'audio';
+type BarState = 'pending' | 'running' | 'done' | 'skipped' | 'error';
+
+interface RunToken {
+  canceled: boolean;
+  phase: RunPhase;
+}
+
+const DEFAULT_LARGE_FILE_MB = 150;
+const configuredLimitMb = Number(import.meta.env.VITE_LARGE_FILE_MB);
+const LARGE_FILE_BYTES =
+  Math.max(1, Number.isFinite(configuredLimitMb) && configuredLimitMb > 0 ? configuredLimitMb : DEFAULT_LARGE_FILE_MB) *
+  1024 *
+  1024;
+
+const SETTINGS_KEY = 'yt-downloader:proxy';
+const BUILD_PROXY: ProxyConfig = {
+  url: (import.meta.env.VITE_PROXY_URL ?? '').trim(),
+  key: (import.meta.env.VITE_PROXY_KEY ?? '').trim(),
+};
+
+let phase: Phase = 'idle';
+let busy = false;
+let currentRun: RunToken | null = null;
+let currentInfo: YtInfo | null = null;
+let mp4Options: Mp4Option[] = [];
+let mp3Source: Mp3Source | null = null;
+let currentPlan: DownloadPlan | null = null;
+let activeKind: Kind = 'video';
+let resultUrl: string | null = null;
+
+// ---------------------------------------------------------------------------
+// Log
+
+const MAX_LOG_LINES = 600;
+const logs: string[] = [];
+let logRenderScheduled = false;
+
+function renderLogs(): void {
+  logRenderScheduled = false;
+  if (!logPanel.open) return;
+  logEl.textContent = logs.join('\n');
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function appendLog(prefix: 'yt-dlp' | 'ffmpeg' | 'app', raw: string): void {
+  const line = cleanLogLine(raw);
+  if (!line) return;
+  const time = new Date().toLocaleTimeString('en-GB', { hour12: false });
+  for (const part of line.split(/\r?\n/)) {
+    if (!part.trim()) continue;
+    logs.push(`[${time}] [${prefix}] ${part}`);
+  }
+  while (logs.length > MAX_LOG_LINES) logs.shift();
+  if (logPanel.open && !logRenderScheduled) {
+    logRenderScheduled = true;
+    requestAnimationFrame(renderLogs);
+  }
+}
+
+const runtime = new YtDlpRuntime((line) => appendLog('yt-dlp', line));
+const converter = new FfmpegConverter((line) => appendLog('ffmpeg', line));
+
+// ---------------------------------------------------------------------------
+// Proxy settings
+
+function loadProxyConfig(): ProxyConfig {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<ProxyConfig>;
+      if (typeof parsed.url === 'string' && typeof parsed.key === 'string') {
+        return { url: parsed.url, key: parsed.key };
+      }
+    }
+  } catch {
+    /* no localStorage (private mode): use build defaults */
+  }
+  return { ...BUILD_PROXY };
+}
+
+let proxyConfig = loadProxyConfig();
+
+function showProxyError(message: string): void {
+  proxyError.textContent = message;
+  proxyError.hidden = !message;
+  proxyUrlInput.setAttribute('aria-invalid', String(Boolean(message) && !message.includes('key')));
+  proxyKeyInput.setAttribute('aria-invalid', String(Boolean(message) && message.includes('key')));
+}
+
+function openSettings(focus: 'url' | 'key'): void {
+  settingsPanel.open = true;
+  settingsPanel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  (focus === 'url' ? proxyUrlInput : proxyKeyInput).focus({ preventScroll: true });
+}
+
+function currentProxy(): ProxyConfig | null {
+  const url = proxyConfig.url.trim();
+  const key = proxyConfig.key.trim();
+  const problem = proxyUrlProblem(url);
+  if (problem) {
+    showError({
+      title: 'Proxy not configured',
+      detail: `${problem} Open Proxy below and enter your Worker URL (see README to deploy it).`,
+    });
+    openSettings('url');
+    return null;
+  }
+  if (!key) {
+    showError({
+      title: 'Proxy not configured',
+      detail: 'Enter the proxy access key (ACCESS_KEY on the Worker) under Proxy or set VITE_PROXY_KEY in .env.local.',
+    });
+    openSettings('key');
+    return null;
+  }
+  return { url, key };
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+
+function showError(info: ErrorInfo): void {
+  errorTitle.textContent = info.title;
+  errorDetail.textContent = info.detail;
+  errorBox.hidden = false;
+  showLogBtn.hidden = logs.length === 0;
+  errorBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function clearError(): void {
+  errorBox.hidden = true;
+  errorTitle.textContent = '';
+  errorDetail.textContent = '';
+}
+
+function hideCanceled(): void {
+  canceledBox.hidden = true;
+}
+
+function showUrlError(message: string): void {
+  urlError.textContent = message;
+  urlError.hidden = !message;
+  urlInput.setAttribute('aria-invalid', String(Boolean(message)));
+}
+
+let toastTimer: number | undefined;
+function showToast(message: string): void {
+  toast.textContent = message;
+  toast.hidden = false;
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toast.hidden = true;
+  }, 3000);
+}
+
+// ---------------------------------------------------------------------------
+// URL validation
+
+function validateVideoUrl(raw: string): string | null {
+  const text = raw.trim();
+  if (!text) {
+    showUrlError('Paste a YouTube link.');
+    urlInput.focus();
+    return null;
+  }
+  const candidate = /^[a-z][a-z0-9+.-]*:/i.test(text) ? text : `https://${text}`;
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    showUrlError('That does not look like a valid URL.');
+    urlInput.focus();
+    return null;
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    showUrlError('Use an http:// or https:// YouTube link.');
+    urlInput.focus();
+    return null;
+  }
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  const isYouTube =
+    host === 'youtube.com' ||
+    host.endsWith('.youtube.com') ||
+    host === 'youtu.be' ||
+    host === 'youtube-nocookie.com' ||
+    host.endsWith('.youtube-nocookie.com');
+  if (!isYouTube) {
+    showUrlError('Paste a youtube.com or youtu.be link. The proxy only allows YouTube domains.');
+    urlInput.focus();
+    return null;
+  }
+  return url.href;
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+
+function renderMedia(info: YtInfo): void {
+  const channel = info.channel || info.uploader || '';
+  mediaTitle.textContent = info.title?.trim() || `Video ${info.id}`;
+  mediaMeta.textContent = [channel, formatDuration(info.duration)].filter(Boolean).join(' · ');
+
+  thumb.hidden = true;
+  thumb.alt = '';
+  thumb.onload = () => {
+    thumb.hidden = false;
+  };
+  thumb.onerror = () => {
+    thumb.hidden = true;
+  };
+  if (info.thumbnail) thumb.src = info.thumbnail;
+  else thumb.removeAttribute('src');
+
+  mediaCard.hidden = false;
+}
+
+function syncTabs(): void {
+  const isVideo = activeKind === 'video';
+  tabVideo.setAttribute('aria-selected', String(isVideo));
+  tabVideo.tabIndex = isVideo ? 0 : -1;
+  tabAudio.setAttribute('aria-selected', String(!isVideo));
+  tabAudio.tabIndex = isVideo ? -1 : 0;
+  panelVideo.hidden = !isVideo;
+  panelAudio.hidden = isVideo;
+}
+
+function selectedBitrate(): Mp3Bitrate {
+  const value = Number(bitrateSelect.value);
+  return (MP3_BITRATES as readonly number[]).includes(value) ? (value as Mp3Bitrate) : 192;
+}
+
+function setLargeFileWarning(element: HTMLElement, plan: DownloadPlan): void {
+  const bigBytes = Math.max(plan.estimatedBytes ?? 0, plan.downloadBytes ?? 0);
+  if (bigBytes >= LARGE_FILE_BYTES) {
+    element.hidden = false;
+    element.textContent = `Large file (~${formatBytes(bigBytes)}). You'll be asked to confirm.`;
+  } else {
+    element.hidden = true;
+    element.textContent = '';
+  }
+}
+
+function updatePlanView(): void {
+  if (!currentInfo) {
+    currentPlan = null;
+    refreshControls();
+    return;
+  }
+
+  if (activeKind === 'video') {
+    const option = mp4Options[Number(qualitySelect.value)];
+    if (!option) {
+      currentPlan = null;
+    } else {
+      const plan = buildMp4Plan(currentInfo, option);
+      currentPlan = plan;
+      const size = plan.estimatedBytes !== null ? `~${formatBytes(plan.estimatedBytes)}` : 'size unknown';
+      const parts = [option.codecLabel, option.needsMux ? 'merge, no re-encode' : 'no conversion', size];
+      if (option.family === 'av1') parts.push('AV1 may not play on older players');
+      videoDetail.textContent = parts.join(' · ');
+      setLargeFileWarning(videoWarning, plan);
+    }
+  } else {
+    if (!mp3Source) {
+      currentPlan = null;
+    } else {
+      const kbps = selectedBitrate();
+      const plan = buildMp3Plan(currentInfo, mp3Source, kbps);
+      currentPlan = plan;
+      const rate = formatBitrateKbps(mp3Source.format);
+      const sourceLabel = mp3Source.fromVideo
+        ? 'MP4 audio'
+        : `${audioCodecLabel(mp3Source.format)}${rate ? ` ${Math.round(rate)} kbps` : ''} (${mp3Source.format.ext ?? 'audio'})`;
+      audioDetail.textContent =
+        `Source: ${sourceLabel} → MP3 ${kbps} kbps · ` +
+        `${plan.estimatedBytes !== null ? `~${formatBytes(plan.estimatedBytes)}` : 'size unknown'}` +
+        `${plan.downloadBytes !== null ? ` (download ~${formatBytes(plan.downloadBytes)})` : ''}`;
+      setLargeFileWarning(audioWarning, plan);
+    }
+  }
+
+  refreshControls();
+}
+
+function populateOptions(): void {
+  qualitySelect.replaceChildren(
+    ...mp4Options.map((option, index) => {
+      const element = document.createElement('option');
+      element.value = String(index);
+      element.textContent = `${option.qualityLabel} · ${option.codecLabel} · ~${formatBytes(option.estimatedBytes)}`;
+      return element;
+    }),
+  );
+  if (mp4Options.length > 0) {
+    // Prefer the highest H.264 + AAC quality; AV1 (1440p/2160p) is the fallback.
+    const preferred = mp4Options.findIndex((option) => option.family === 'h264');
+    qualitySelect.value = String(preferred >= 0 ? preferred : 0);
+  }
+
+  const videoAvailable = mp4Options.length > 0;
+  const audioAvailable = mp3Source !== null;
+  tabVideo.disabled = !videoAvailable;
+  tabAudio.disabled = !audioAvailable;
+  tabVideo.setAttribute('aria-disabled', String(!videoAvailable));
+  tabAudio.setAttribute('aria-disabled', String(!audioAvailable));
+
+  activeKind = videoAvailable ? 'video' : 'audio';
+  optionsCard.hidden = false;
+  syncTabs();
+  updatePlanView();
+}
+
+function selectKind(kind: Kind): void {
+  if (kind === 'video' && mp4Options.length === 0) return;
+  if (kind === 'audio' && mp3Source === null) return;
+  if (activeKind === kind) return;
+  activeKind = kind;
+  syncTabs();
+  updatePlanView();
+}
+
+// ---------------------------------------------------------------------------
+// Progress bars
+
+function setBar(bar: HTMLElement, fill: HTMLElement, ratio: number | null, state: BarState): void {
+  bar.dataset.state = state;
+  bar.classList.toggle('is-indeterminate', state === 'running' && ratio === null);
+  if (state === 'pending') {
+    fill.style.width = '0%';
+  } else if (state === 'running') {
+    fill.style.width = ratio === null ? '' : `${(Math.min(1, Math.max(0, ratio)) * 100).toFixed(1)}%`;
+  } else {
+    fill.style.width = '100%';
+  }
+  if (ratio !== null) bar.setAttribute('aria-valuenow', String(Math.round(Math.min(1, Math.max(0, ratio)) * 100)));
+  else bar.removeAttribute('aria-valuenow');
+}
+
+function resetProgress(): void {
+  setBar(downloadBar, downloadFill, null, 'pending');
+  downloadPercent.textContent = '';
+  downloadDetail.textContent = '';
+  setBar(convertBar, convertFill, null, 'pending');
+  convertPercent.textContent = '';
+  convertDetail.textContent = '';
+  progressAnnounce.textContent = '';
+}
+
+function onDownloadProgress(
+  event: Extract<YtDlpProgress, { type: 'download' }>,
+  partIndex: number,
+  totalParts: number,
+  plan: DownloadPlan,
+): void {
+  const partLabel = plan.kind === 'video' && plan.needsConversion ? (partIndex === 0 ? 'video' : 'audio') : '';
+  const { downloadedBytes, totalBytes, speed, eta } = event;
+  const partRatio =
+    totalBytes !== null && totalBytes > 0 && downloadedBytes !== null
+      ? Math.min(1, Math.max(0, downloadedBytes / totalBytes))
+      : null;
+  const overall = (partIndex + (partRatio ?? 0)) / totalParts;
+
+  if (partRatio === null) {
+    setBar(downloadBar, downloadFill, null, 'running');
+    downloadPercent.textContent = '…';
+  } else {
+    setBar(downloadBar, downloadFill, overall, 'running');
+    downloadPercent.textContent = formatPercent(overall);
+  }
+
+  const pieces = [
+    totalParts > 1 ? `Part ${partIndex + 1}/${totalParts}${partLabel ? ` ${partLabel}` : ''}` : '',
+    totalBytes !== null && downloadedBytes !== null
+      ? `${formatBytes(downloadedBytes)} of ${formatBytes(totalBytes)}`
+      : downloadedBytes !== null
+        ? formatBytes(downloadedBytes)
+        : '',
+    speed ? `${formatBytes(speed)}/s` : '',
+    eta ? `${formatEta(eta)} left` : '',
+  ].filter(Boolean);
+  downloadDetail.textContent = pieces.join(' · ');
+}
+
+function beginConversion(label: string): void {
+  setBar(convertBar, convertFill, null, 'running');
+  convertPercent.textContent = '…';
+  convertDetail.textContent = label;
+  progressAnnounce.textContent = `${label}.`;
+}
+
+function onConversionProgress(progress: ConversionProgress, label: string): void {
+  if (progress.ratio === null) {
+    setBar(convertBar, convertFill, null, 'running');
+    convertPercent.textContent = '…';
+  } else {
+    setBar(convertBar, convertFill, progress.ratio, 'running');
+    convertPercent.textContent = formatPercent(progress.ratio);
+  }
+  convertDetail.textContent = label;
+}
+
+function elapsedText(milliseconds: number): string {
+  if (milliseconds < 1000) return `${Math.max(1, Math.round(milliseconds))} ms`;
+  const seconds = milliseconds / 1000;
+  return `${seconds.toFixed(seconds < 10 ? 1 : 0)} s`;
+}
+
+function finishConversion(doneLabel: string, startedAt: number): void {
+  setBar(convertBar, convertFill, 1, 'done');
+  convertPercent.textContent = '100%';
+  convertDetail.textContent = `${doneLabel} in ${elapsedText(performance.now() - startedAt)}`;
+  progressAnnounce.textContent = 'Conversion finished. File ready.';
+}
+
+// ---------------------------------------------------------------------------
+// Controls
+
+function refreshControls(): void {
+  const analyzing = busy && phase === 'analyzing';
+  const working = busy && (phase === 'downloading' || phase === 'converting');
+
+  urlInput.disabled = busy;
+  analyzeBtn.disabled = busy;
+  analyzeBtn.hidden = analyzing;
+  cancelAnalyzeBtn.hidden = !analyzing;
+
+  qualitySelect.disabled = busy || mp4Options.length === 0;
+  bitrateSelect.disabled = busy || mp3Source === null;
+  tabVideo.disabled = busy || mp4Options.length === 0;
+  tabAudio.disabled = busy || mp3Source === null;
+
+  downloadBtn.hidden = working;
+  downloadBtn.disabled = busy || currentPlan === null;
+  downloadBtn.textContent = !currentPlan ? 'Download' : currentPlan.kind === 'video' ? 'Download MP4' : 'Download MP3';
+  cancelBtn.hidden = !working;
+  cancelProgressBtn.hidden = !working;
+
+  proxyUrlInput.disabled = busy;
+  proxyKeyInput.disabled = busy;
+  saveProxyBtn.disabled = busy;
+  resetProxyBtn.disabled = busy;
+}
+
+function setBusy(value: boolean): void {
+  busy = value;
+  refreshControls();
+}
+
+// ---------------------------------------------------------------------------
+// Result
+
+function clearResult(): void {
+  resultCard.hidden = true;
+  resultName.textContent = '';
+  resultMeta.textContent = '';
+  resultLink.removeAttribute('href');
+  if (resultUrl) {
+    URL.revokeObjectURL(resultUrl);
+    resultUrl = null;
+  }
+}
+
+function presentResult(data: Uint8Array, plan: DownloadPlan): void {
+  const blob = new Blob([data as BlobPart], { type: plan.mimeType });
+  if (resultUrl) URL.revokeObjectURL(resultUrl);
+  resultUrl = URL.createObjectURL(blob);
+  resultLink.href = resultUrl;
+  resultLink.download = plan.fileName;
+  resultName.textContent = plan.fileName;
+  resultMeta.textContent = `${formatBytes(blob.size)} · ${plan.kind === 'video' ? 'MP4' : `MP3 ${plan.mp3Bitrate ?? ''} kbps`}`;
+  resultCard.hidden = false;
+  resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  // Try to save right away. If the browser blocks it, the "Save again" link stays.
+  try {
+    resultLink.click();
+  } catch {
+    /* user can click "Save again" */
+  }
+}
+
+function extOf(fileName: string, fallback: string): string {
+  const dot = fileName.lastIndexOf('.');
+  const ext = dot >= 0 ? fileName.slice(dot + 1).toLowerCase() : '';
+  return /^[a-z0-9]{1,5}$/.test(ext) ? ext : fallback;
+}
+
+// ---------------------------------------------------------------------------
+// Analyze
+
+function resetForNewAnalysis(): void {
+  currentInfo = null;
+  mp4Options = [];
+  mp3Source = null;
+  currentPlan = null;
+  activeKind = 'video';
+  optionsCard.hidden = true;
+  mediaCard.hidden = true;
+  progressCard.hidden = true;
+  clearResult();
+  resetProgress();
+  thumb.removeAttribute('src');
+}
+
+async function analyze(rawUrl: string): Promise<void> {
+  if (busy) return;
+  const url = validateVideoUrl(rawUrl);
+  if (!url) return;
+
+  clearError();
+  hideCanceled();
+  resetForNewAnalysis();
+  const config = currentProxy();
+  if (!config) return;
+
+  const token: RunToken = { canceled: false, phase: 'analyze' };
+  currentRun = token;
+  phase = 'analyzing';
+  setBusy(true);
+  engineText.textContent = 'Loading yt-dlp runtime…';
+  engineStatus.hidden = false;
+
+  try {
+    const ytdlp = await runtime.get(config);
+    if (token.canceled) return;
+    engineText.textContent = 'Fetching video info…';
+
+    const info = await extractInfoWithRetry(ytdlp, url, {
+      isCancelled: () => token.canceled,
+      onRetry: (attempt, retries) => {
+        engineText.textContent = `Bot check. Retrying (${attempt} of ${retries})…`;
+        appendLog('app', `YouTube bot check; retry ${attempt}/${retries}`);
+      },
+    });
+    if (token.canceled) return;
+
+    const maybePlaylist = info as YtInfo & { entries?: unknown };
+    if (maybePlaylist._type === 'playlist' || Array.isArray(maybePlaylist.entries)) {
+      throw new UserError('This is a playlist or channel', "Paste the link of a single video. Playlists, channels and search results are not supported.");
+    }
+    if (!info || typeof info.id !== 'string' || !Array.isArray(info.formats)) {
+      throw new UserError('Could not read video info', 'YouTube returned an unexpected response. Try analyzing the link again.');
+    }
+
+    const options = pickMp4Options(info);
+    const audioSource = pickMp3Source(info);
+    if (options.length === 0 && !audioSource) {
+      throw new UserError(
+        'No downloadable formats',
+        "YouTube offered no MP4 without re-encoding and no audio to convert. The video may be region-, age- or members-only.",
+      );
+    }
+
+    currentInfo = info;
+    mp4Options = options;
+    mp3Source = audioSource;
+    appendLog(
+      'app',
+      `Analyzed: ${options.length} MP4 option(s), audio source: ${audioSource?.format.format_id ?? 'none'}`,
+    );
+    renderMedia(info);
+    populateOptions();
+    phase = 'ready';
+  } catch (error) {
+    if (token.canceled) return;
+    phase = 'idle';
+    showError(explainError(error, { proxyUrl: config.url }));
+  } finally {
+    if (currentRun === token) {
+      engineStatus.hidden = true;
+      currentRun = null;
+      setBusy(false);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Large file confirmation
+
+function confirmLargeDownload(plan: DownloadPlan, bigBytes: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const items: string[] = [];
+    if (plan.downloadBytes !== null) items.push(`Download: ${formatBytes(plan.downloadBytes)}`);
+    if (plan.estimatedBytes !== null) items.push(`Output: ${formatBytes(plan.estimatedBytes)}`);
+    if (plan.kind === 'video' && plan.needsConversion) {
+      items.push('Merging holds video, audio and the output in memory at once.');
+    }
+    confirmDetail.textContent =
+      `About ${formatBytes(bigBytes)}. Everything is processed in this tab's memory and may fail on low-memory devices.`;
+    confirmList.replaceChildren(
+      ...items.map((text) => {
+        const li = document.createElement('li');
+        li.textContent = text;
+        return li;
+      }),
+    );
+    confirmDialog.returnValue = 'cancel';
+    const onClose = () => {
+      confirmDialog.removeEventListener('close', onClose);
+      resolve(confirmDialog.returnValue === 'confirm');
+    };
+    confirmDialog.addEventListener('close', onClose);
+    confirmDialog.showModal();
+    confirmOk.focus();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Download + conversion
+
+async function startDownload(): Promise<void> {
+  if (busy || !currentInfo || !currentPlan) return;
+  const config = currentProxy();
+  if (!config) return;
+
+  const plan = currentPlan;
+  const info = currentInfo;
+  const bigBytes = Math.max(plan.estimatedBytes ?? 0, plan.downloadBytes ?? 0);
+  if (bigBytes >= LARGE_FILE_BYTES) {
+    const confirmed = await confirmLargeDownload(plan, bigBytes);
+    if (!confirmed || busy) return;
+  }
+
+  clearError();
+  hideCanceled();
+  clearResult();
+  progressCard.hidden = false;
+  resetProgress();
+  setBar(downloadBar, downloadFill, null, 'running');
+  downloadDetail.textContent = 'Starting…';
+  progressCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+  const token: RunToken = { canceled: false, phase: 'download' };
+  currentRun = token;
+  phase = 'downloading';
+  setBusy(true);
+
+  let totalDownloaded = 0;
+  let conversionStarted = false;
+
+  try {
+    // Usually the runtime is already loaded. After a canceled download it is
+    // recreated here (fast, since the assets are in the browser cache).
+    const ytdlp = await runtime.get(config);
+    if (token.canceled) throw new CancelledError();
+
+    const totalParts = plan.formatIds.length;
+    const parts: BrowserFile[] = [];
+    for (let index = 0; index < totalParts; index++) {
+      if (token.canceled) throw new CancelledError();
+      const partLabel = plan.kind === 'video' && plan.needsConversion ? (index === 0 ? 'video' : 'audio') : '';
+      if (index > 0) {
+        downloadDetail.textContent = `Part ${index + 1}/${totalParts}${partLabel ? ` (${partLabel})` : ''}…`;
+      }
+
+      const file = await downloadFormat(ytdlp, info, plan.formatIds[index]!, {
+        isCancelled: () => token.canceled,
+        onProgress: (event) => {
+          if (token.canceled || token.phase !== 'download') return;
+          if (event.type !== 'download') return;
+          if (event.status === 'finished') {
+            totalDownloaded += event.downloadedBytes ?? 0;
+            return;
+          }
+          if (event.status === 'downloading') onDownloadProgress(event, index, totalParts, plan);
+        },
+      });
+      parts.push(file);
+    }
+    if (token.canceled) throw new CancelledError();
+
+    setBar(downloadBar, downloadFill, 1, 'done');
+    downloadPercent.textContent = '100%';
+    downloadDetail.textContent = `Downloaded${totalDownloaded > 0 ? ` · ${formatBytes(totalDownloaded)}` : ''}`;
+    progressAnnounce.textContent = 'Download finished. Starting conversion.';
+
+    token.phase = 'convert';
+    phase = 'converting';
+    refreshControls();
+    if (token.canceled) throw new CancelledError();
+
+    let output: Uint8Array;
+
+    if (plan.kind === 'video') {
+      if (plan.needsConversion) {
+        const video = parts[0]!;
+        const audio = parts[1]!;
+        const videoName = `video.${extOf(video.name, 'mp4')}`;
+        const audioName = `audio.${extOf(audio.name, 'm4a')}`;
+        conversionStarted = true;
+        beginConversion(plan.conversionLabel);
+        const startedAt = performance.now();
+        output = await converter.run({
+          inputs: [
+            { name: videoName, data: video.data },
+            { name: audioName, data: audio.data },
+          ],
+          args: muxArgs(videoName, audioName, 'output.mp4'),
+          outputName: 'output.mp4',
+          durationSeconds: info.duration ?? null,
+          onProgress: (progress) => onConversionProgress(progress, plan.conversionLabel),
+        });
+        finishConversion('Merged', startedAt);
+      } else {
+        output = parts[0]!.data;
+        setBar(convertBar, convertFill, 1, 'skipped');
+        convertPercent.textContent = '—';
+        convertDetail.textContent = 'No conversion needed: MP4 already has audio.';
+        progressAnnounce.textContent = 'No conversion needed. File ready.';
+      }
+    } else {
+      const audio = parts[0]!;
+      const inputName = `audio.${extOf(audio.name, 'm4a')}`;
+      const kbps = plan.mp3Bitrate ?? 192;
+      conversionStarted = true;
+      beginConversion(plan.conversionLabel);
+      const startedAt = performance.now();
+      output = await converter.run({
+        inputs: [{ name: inputName, data: audio.data }],
+        args: mp3Args(inputName, kbps, 'output.mp3'),
+        outputName: 'output.mp3',
+        durationSeconds: info.duration ?? null,
+        onProgress: (progress) => onConversionProgress(progress, plan.conversionLabel),
+      });
+      finishConversion(`MP3 ${kbps} kbps`, startedAt);
+    }
+
+    if (token.canceled) throw new CancelledError();
+    phase = 'ready';
+    presentResult(output, plan);
+  } catch (error) {
+    if (token.canceled || error instanceof CancelledError) return;
+    phase = 'ready';
+    if (conversionStarted) {
+      setBar(convertBar, convertFill, null, 'error');
+      convertPercent.textContent = 'Failed';
+    } else {
+      setBar(downloadBar, downloadFill, null, 'error');
+      downloadPercent.textContent = 'Failed';
+    }
+    showError(explainError(error, { proxyUrl: config.url }));
+  } finally {
+    if (currentRun === token) {
+      currentRun = null;
+      setBusy(false);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cancel
+
+function cancelRun(): void {
+  const token = currentRun;
+  if (!token) return;
+  token.canceled = true;
+  currentRun = null;
+
+  // terminate() is the only way to stop an in-flight download/conversion.
+  if (token.phase === 'convert') converter.terminate();
+  else runtime.terminate();
+
+  engineStatus.hidden = true;
+  progressCard.hidden = true;
+  canceledBox.hidden = false;
+  phase = currentInfo ? 'ready' : 'idle';
+  setBusy(false);
+  appendLog('app', 'Canceled by user.');
+}
+
+// ---------------------------------------------------------------------------
+// Events
+
+analyzeForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  void analyze(urlInput.value);
+});
+
+urlInput.addEventListener('input', () => {
+  if (urlInput.getAttribute('aria-invalid') === 'true') showUrlError('');
+});
+
+// Pasting a link starts analysis immediately. Pasting anywhere else on the page
+// also works when the text is a YouTube link (pastes into Log and fields are ignored).
+document.addEventListener('paste', (event) => {
+  if (busy) return;
+  const text = event.clipboardData?.getData('text/plain')?.trim() ?? '';
+  if (!text) return;
+  const target = event.target;
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+    if (target !== urlInput) return;
+  } else if (!/youtu\.?be|youtube\.com/i.test(text)) {
+    return;
+  }
+  event.preventDefault();
+  urlInput.value = text;
+  showUrlError('');
+  void analyze(text);
+});
+
+cancelAnalyzeBtn.addEventListener('click', cancelRun);
+cancelBtn.addEventListener('click', cancelRun);
+cancelProgressBtn.addEventListener('click', cancelRun);
+downloadBtn.addEventListener('click', () => {
+  void startDownload();
+});
+
+for (const tab of [tabVideo, tabAudio]) {
+  tab.addEventListener('click', () => {
+    selectKind(tab.dataset.kind === 'audio' ? 'audio' : 'video');
+  });
+  tab.addEventListener('keydown', (event) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const target = tab === tabVideo ? tabAudio : tabVideo;
+    if (target.disabled) return;
+    selectKind(target === tabAudio ? 'audio' : 'video');
+    target.focus();
+  });
+}
+
+qualitySelect.addEventListener('change', updatePlanView);
+bitrateSelect.addEventListener('change', updatePlanView);
+
+showLogBtn.addEventListener('click', () => {
+  logPanel.open = true;
+  renderLogs();
+  logPanel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  logEl.focus({ preventScroll: true });
+});
+
+logPanel.addEventListener('toggle', renderLogs);
+
+copyLogBtn.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(logs.join('\n') || '(empty)');
+    showToast('Log copied.');
+  } catch {
+    showToast("Couldn't copy; select the text manually.");
+  }
+});
+
+saveProxyBtn.addEventListener('click', () => {
+  if (busy) return;
+  const url = proxyUrlInput.value.trim();
+  const key = proxyKeyInput.value.trim();
+  const problem = proxyUrlProblem(url);
+  if (problem) return showProxyError(problem);
+  if (!key) return showProxyError('Enter the access key (ACCESS_KEY on the Worker).');
+  showProxyError('');
+  proxyConfig = { url, key };
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(proxyConfig));
+  } catch {
+    /* no localStorage: applies to this page only */
+  }
+  // The next yt-dlp call uses the new config; the current analysis stays valid.
+  runtime.terminate();
+  appendLog('app', `Proxy set to ${url}`);
+  showToast('Proxy settings saved.');
+});
+
+resetProxyBtn.addEventListener('click', () => {
+  if (busy) return;
+  proxyConfig = { ...BUILD_PROXY };
+  proxyUrlInput.value = proxyConfig.url;
+  proxyKeyInput.value = proxyConfig.key;
+  try {
+    localStorage.removeItem(SETTINGS_KEY);
+  } catch {
+    /* ignore */
+  }
+  runtime.terminate();
+  showProxyError('');
+  showToast('Using build defaults.');
+});
+
+// ---------------------------------------------------------------------------
+// Init
+
+proxyUrlInput.value = proxyConfig.url;
+proxyKeyInput.value = proxyConfig.key;
+resetProgress();
+clearResult();
+refreshControls();

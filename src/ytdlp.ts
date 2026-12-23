@@ -1,0 +1,181 @@
+// Camada de acesso ao yt-dlp (Python + Pyodide em um Web Worker, via
+// @project516/yt-dlp-wasm). O Worker é criado pela própria biblioteca; aqui
+// cuidamos do ciclo de vida (reaproveitar, encerrar para cancelar, recriar).
+
+import { createYtDlp, type BrowserFile, type YtDlp, type YtDlpProgress } from '@project516/yt-dlp-wasm';
+
+import { CancelledError, UserError, isTransientBotCheck } from './errors';
+import type { ProxyConfig, YtInfo } from './types';
+
+/** URL de um arquivo gerado em public/ (funciona com base relativa). */
+export function assetUrl(relativePath: string): string {
+  return new URL(relativePath, document.baseURI).href;
+}
+
+/** Validates the proxy URL. Returns an error message or an empty string. */
+export function proxyUrlProblem(value: string): string {
+  if (!value.trim()) return 'Enter the proxy URL (for example https://your-worker.workers.dev/).';
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    return 'The proxy URL is not valid.';
+  }
+  const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]';
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
+    return 'The proxy URL must start with https:// (http:// is only allowed for localhost).';
+  }
+  if (url.search || url.hash) return 'The proxy URL must not contain ? or #.';
+  return '';
+}
+
+export interface RuntimeLog {
+  line: string;
+  source: 'yt-dlp' | 'ffmpeg' | 'app';
+}
+
+/**
+ * Mantém uma instância do yt-dlp. `terminate()` é a única forma de cancelar
+ * um download em andamento; a próxima chamada a `get()` cria outra instância.
+ */
+export class YtDlpRuntime {
+  private instance: YtDlp | null = null;
+  private pending: Promise<YtDlp> | null = null;
+  private pendingToken: object | null = null;
+  private activeKey = '';
+
+  constructor(private readonly onLog: (line: string) => void) {}
+
+  get(config: ProxyConfig): Promise<YtDlp> {
+    const key = JSON.stringify([config.url, config.key]);
+    if (this.instance && this.activeKey === key) return Promise.resolve(this.instance);
+    if (this.pending && this.pendingToken) return this.pending;
+
+    this.terminate();
+    const token = {};
+    this.pendingToken = token;
+    const promise = createYtDlp({
+      corsProxy: config.url,
+      corsProxyKey: config.key || undefined,
+      snapshotURL: assetUrl('ytdlp/snapshot.bin'),
+      pyodideIndexURL: assetUrl('pyodide/'),
+      onLog: (line) => this.onLog(line),
+    }).then(
+      (ytdlp) => {
+        if (this.pendingToken !== token) {
+          // Cancelado enquanto o runtime carregava: descarta esta instância.
+          ytdlp.terminate();
+          throw new CancelledError();
+        }
+        this.pending = null;
+        this.pendingToken = null;
+        this.instance = ytdlp;
+        this.activeKey = key;
+        return ytdlp;
+      },
+      (error) => {
+        if (this.pendingToken === token) {
+          this.pending = null;
+          this.pendingToken = null;
+        }
+        throw error;
+      },
+    );
+    this.pending = promise;
+    return promise;
+  }
+
+  /** Encerra o Worker imediatamente (cancela qualquer chamada em andamento). */
+  terminate(): void {
+    this.pendingToken = null;
+    this.pending = null;
+    this.activeKey = '';
+    const instance = this.instance;
+    this.instance = null;
+    if (instance) {
+      try {
+        instance.terminate();
+      } catch {
+        /* já encerrado */
+      }
+    }
+  }
+}
+
+function sleep(ms: number, isCancelled: () => boolean): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const tick = () => {
+      if (isCancelled()) return reject(new CancelledError());
+      if (Date.now() - started >= ms) return resolve();
+      setTimeout(tick, Math.min(250, ms));
+    };
+    setTimeout(tick, Math.min(250, ms));
+  });
+}
+
+export interface ExtractOptions {
+  retries?: number;
+  isCancelled: () => boolean;
+  /** Chamado antes de cada nova tentativa (1 = primeira repetição). */
+  onRetry?: (attempt: number, retries: number) => void;
+}
+
+/**
+ * Extrai as informações do vídeo. Se o YouTube responder com verificação
+ * anti-bot ou 429, tenta de novo algumas vezes: com IPs compartilhados do
+ * Worker a resposta varia de uma requisição para outra.
+ */
+export async function extractInfoWithRetry(ytdlp: YtDlp, url: string, options: ExtractOptions): Promise<YtInfo> {
+  const retries = options.retries ?? 3;
+  for (let attempt = 1; ; attempt++) {
+    if (options.isCancelled()) throw new CancelledError();
+    try {
+      const info = (await ytdlp.extractInfo(url, { noplaylist: true })) as YtInfo;
+      if (options.isCancelled()) throw new CancelledError();
+      return info;
+    } catch (error) {
+      if (options.isCancelled()) throw new CancelledError();
+      if (attempt > retries || !isTransientBotCheck(error)) throw error;
+      options.onRetry?.(attempt, retries);
+      await sleep(1500 * attempt, options.isCancelled);
+    }
+  }
+}
+
+export interface DownloadOptions {
+  isCancelled: () => boolean;
+  onProgress?: (event: YtDlpProgress) => void;
+}
+
+/**
+ * Baixa UM formato (um arquivo). Não pede merge nem postprocessamento ao
+ * yt-dlp: juntar vídeo + áudio e converter para MP3 é papel do nosso
+ * ffmpeg.wasm, com barra de progresso própria.
+ */
+export async function downloadFormat(
+  ytdlp: YtDlp,
+  info: YtInfo,
+  formatId: string,
+  options: DownloadOptions,
+): Promise<BrowserFile> {
+  const files = await ytdlp.download(
+    info as unknown as Record<string, unknown>,
+    {
+      format: formatId,
+      noplaylist: true,
+      fixup: 'never',
+      outtmpl: '%(title).120B [%(id)s].%(ext)s',
+    },
+    { onProgress: (event) => options.onProgress?.(event) },
+  );
+  if (options.isCancelled()) throw new CancelledError();
+  const file = files[0];
+  if (!file || !('data' in file)) {
+    throw new UserError(
+      'No file produced',
+      `yt-dlp produced no file for format ${formatId}. Analyze the link again or pick another quality.`,
+    );
+  }
+  return file;
+}

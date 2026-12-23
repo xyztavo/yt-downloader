@@ -1,0 +1,177 @@
+# yt
+
+Personal YouTube downloader that runs in the browser: MP4 (no re-encoding) and MP3 (128/192/320 kbps).
+yt-dlp runs on Pyodide in a Web Worker, YouTube's JS challenges are solved by yt-dlp-ejs on the browser's own JS
+engine, and ffmpeg.wasm merges or converts the files. The only server component is a small Cloudflare Worker that
+relays requests to YouTube.
+
+Use it only for videos you own or are allowed to download. No DRM, paywall or login bypass.
+
+## How it works
+
+```
+Browser (static Vite + TypeScript)
+├── src/main.ts             UI, progress, cancel, large-file confirmation
+├── @project516/yt-dlp-wasm 0.9.2
+│   └── Web Worker (Pyodide 314.0.8): yt-dlp 2026.12.12 + yt-dlp-ejs 0.9.0
+├── @ffmpeg/ffmpeg 0.13.0 + @ffmpeg/core 0.13.0 (single-thread)
+│   ├── MP4: H.264/AV1 video + AAC audio, -c copy
+│   └── MP3: libmp3lame, -ac 2
+└── fetch → Cloudflare Worker → youtube.com / *.googlevideo.com
+```
+
+- The library wraps upstream yt-dlp unmodified. Only its documented API is used (`createYtDlp`, `extractInfo`,
+  `download`, `terminate`, `onLog`).
+- Pasting a link into the URL field (or anywhere on the page) starts analysis immediately; the Analyze button remains
+  as a fallback.
+- yt-dlp never merges anything here. The app downloads one format at a time, then ffmpeg.wasm merges video + audio or
+  converts audio, so download and conversion have separate progress bars and cancellation.
+- MP4 is always stream copy. Only direct https formats in an `mp4` container are eligible: H.264/AV1/VP9 video + AAC
+  in `m4a`, or a progressive MP4 that already has both. HLS (`m3u8_native`) is excluded. Per height, H.264 + AAC wins;
+  AV1 only appears where H.264 does not exist (usually 1440p and 2160p) and is labelled as such.
+- MP3 uses the highest-bitrate audio-only stream as source (falls back to the best progressive MP4).
+- Files ≥ 150 MB (`VITE_LARGE_FILE_MB`) show a warning and require confirmation. Everything stays in the tab's memory.
+- Assets (yt-dlp snapshot, Pyodide, ffmpeg core) are copied from the pinned npm packages into `public/` at build time;
+  no CDN is needed by default.
+
+## Layout
+
+```
+index.html
+src/
+  main.ts        UI flow and state
+  style.css      minimal dark theme
+  formats.ts     MP4/MP3 selection logic
+  ytdlp.ts       yt-dlp runtime, retries, one-format download
+  ffmpeg.ts      ffmpeg.wasm merge / MP3 conversion
+  errors.ts      error messages
+  util.ts        formatting
+  types.ts
+tests/           41 unit tests + real YouTube format fixture
+scripts/
+  copy-assets.mjs
+  smoke-node.mjs
+proxy/
+  src/worker.js
+  test/worker.test.mjs   11 tests
+  wrangler.toml
+.github/workflows/deploy-pages.yml
+```
+
+## Requirements
+
+- Node.js ≥ 25 (Node 26 recommended).
+- A browser with JSPI: Chrome/Edge 137+, Firefox 153+ or Safari 27+, on `https://` or `http://localhost`.
+- A Cloudflare account for the Worker.
+
+## Run locally
+
+```bash
+npm install
+(cd proxy && npm install)
+```
+
+Proxy (port 8787):
+
+```bash
+cd proxy
+cp .dev.vars.example .dev.vars     # set ACCESS_KEY, e.g. openssl rand -hex 24
+npm run dev
+```
+
+Frontend (port 5173), in another terminal:
+
+```bash
+cp .env.example .env.local         # VITE_PROXY_URL=http://127.0.0.1:8787/ and VITE_PROXY_KEY=<same key>
+npm run dev
+```
+
+First analysis downloads ~30 MB (yt-dlp snapshot + Pyodide); first conversion loads ~33 MB of ffmpeg. Both are
+cached by the browser.
+
+## Tests
+
+```bash
+npm test                           # 41 unit tests
+npm run typecheck
+(cd proxy && npm test)             # 11 proxy tests
+npm run smoke:node                 # yt-dlp in Node: list formats
+npm run smoke:node -- "https://www.youtube.com/watch?v=jNQXAC9IVRw" 140   # download one format to a temp dir
+npm run build && npm run preview   # production build on :4173
+```
+
+Proxy check with the local Worker running:
+
+```bash
+curl -i -X OPTIONS 'http://127.0.0.1:8787/?url=https%3A%2F%2Fwww.youtube.com%2F' \
+  -H 'Origin: http://localhost:5173' -H 'Access-Control-Request-Method: GET' \
+  -H 'Access-Control-Request-Headers: x-ytdlp-headers, x-ytdlp-key'
+
+curl -s -D - -o /dev/null 'http://127.0.0.1:8787/?url=https%3A%2F%2Fwww.youtube.com%2Frobots.txt' \
+  -H 'Origin: http://localhost:5173' -H 'X-Ytdlp-Key: YOUR_KEY'
+```
+
+## Proxy
+
+Protocol (compatible with yt-dlp-wasm): request `/?url=<encoded target>` with `X-Ytdlp-Key` and
+`X-Ytdlp-Headers` (JSON of headers the browser cannot set directly, including `Range`, `Cookie`, `User-Agent`).
+Response streams the upstream body; the real status, reason and headers come back in `X-Ytdlp-Status`,
+`X-Ytdlp-Reason` and `X-Ytdlp-Response-Headers`. Redirects are not followed.
+
+- Origins: exact list in `ALLOWED_ORIGINS` (`http://localhost:*` supported). `*` is rejected.
+- Key: `ACCESS_KEY` is required; requests without a matching `X-Ytdlp-Key` get 403.
+- Targets: https only, default port, no credentials, and only `youtube.com`, `youtu.be`, `youtube-nocookie.com`,
+  `googlevideo.com` or their subdomains.
+- Methods: GET, HEAD, POST, OPTIONS. Bodies and responses are streamed, never buffered.
+- The key is visible in the frontend bundle. It keeps random sites and scanners off the Worker; it is not a secret.
+
+Deploy the Worker:
+
+```bash
+cd proxy
+npx wrangler login
+# set ALLOWED_ORIGINS in wrangler.toml to your real origin, e.g. "https://USERNAME.github.io"
+npx wrangler deploy
+npx wrangler secret put ACCESS_KEY
+```
+
+If YouTube answers "Sign in to confirm you're not a bot" through the Worker, the app retries up to 3 times. Cloudflare
+Workers use shared datacenter IPs; if the check persists, run the proxy on a residential connection (the yt-dlp-wasm
+repo ships a compatible Node proxy for that) and point `VITE_PROXY_URL` to it.
+
+## Deploy the frontend
+
+The build outputs `dist/` with relative paths, so it works from any subpath.
+
+GitHub Pages is set up: push to `main`, enable **Settings → Pages → GitHub Actions**, and add the Actions variable
+`VITE_PROXY_URL` plus the secret `VITE_PROXY_KEY` (Settings → Secrets and variables → Actions). Then add
+`https://USERNAME.github.io` to `ALLOWED_ORIGINS` and redeploy the Worker.
+
+Cloudflare Pages rejects files above 25 MiB and `ffmpeg-core.wasm` is ~33 MB. For that host, build with:
+
+```
+VITE_FFMPEG_CORE_URL=https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.13.0/dist/esm
+```
+
+`copy-assets` then leaves `public/ffmpeg/` out and ffmpeg.wasm loads its core from jsDelivr at the same pinned
+version.
+
+## Limits
+
+- No cookies/login: private, age-restricted, members-only or purchased videos are not supported.
+- One video per link; playlists, channels and search are not supported.
+- Above 1080p YouTube usually offers only AV1 in MP4; VP9/WebM is not converted for MP4 (that would mean re-encoding).
+- Memory: download, temporary files and output live in the tab. A 300 MB MP4 can peak around 1 GB during the merge.
+- First load is slow; ffmpeg is single-threaded.
+- The best AAC stream may be 5.1; MP4 keeps all channels, MP3 is downmixed to stereo.
+
+## Pinned versions
+
+`@project516/yt-dlp-wasm` 0.9.2 (yt-dlp 2026.12.12, yt-dlp-ejs 0.9.0, Pyodide 314.0.8), `@ffmpeg/ffmpeg` 0.13.0,
+`@ffmpeg/core` 0.13.0, `vite` 8.4.5, `typescript` 7.1.2, `vitest` 5.1.2, `@types/node` 26.6.12, `wrangler` 4.177.0.
+Exact versions only; both lockfiles are committed.
+
+## Licenses
+
+`@project516/yt-dlp-wasm` is AGPL-3.0-or-later (fork changes) and Unlicense (yt-dlp). yt-dlp-ejs is Unlicense.
+ffmpeg.wasm is MIT. If you publish the site, keep the source available.

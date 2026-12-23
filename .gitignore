@@ -1,0 +1,11 @@
+node_modules/
+dist/
+public/ytdlp/
+public/pyodide/
+public/ffmpeg/
+.env.local
+.env.*.local
+proxy/.dev.vars
+proxy/.wrangler/
+.DS_Store
+*.log

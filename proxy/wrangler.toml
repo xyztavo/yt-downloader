@@ -1,0 +1,12 @@
+name = "yt-downloader-proxy"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Origins allowed to call this Worker. Replace with your deployed frontend origin(s).
+[vars]
+ALLOWED_ORIGINS = "https://xyztavo.github.io,http://localhost:5173,http://127.0.0.1:5173"
+
+# ACCESS_KEY is required and never stored here. Set it with:
+#   npx wrangler secret put ACCESS_KEY
+# For local development copy .dev.vars.example to .dev.vars and fill it in.
