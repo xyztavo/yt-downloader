@@ -681,17 +681,19 @@ function presentResult(data: Uint8Array, plan: DownloadPlan): void {
 function sendEmbedResult(data: Uint8Array, plan: DownloadPlan, info: YtInfo, cover: CoverImage | null): void {
   const peer = embedPeer;
   if (!peer) return;
-  embedPeer = null;
-  const fileBuffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
-  const transfer: Transferable[] = [fileBuffer];
-  let coverPayload: { ext: string; mime: string; buffer: ArrayBuffer } | null = null;
-  if (cover) {
-    const ext = cover.name.toLowerCase().endsWith('.png') ? 'png' : 'jpg';
-    const buffer = cover.data.buffer.slice(cover.data.byteOffset, cover.data.byteOffset + cover.data.byteLength) as ArrayBuffer;
-    coverPayload = { ext, mime: ext === 'png' ? 'image/png' : 'image/jpeg', buffer };
-    transfer.push(buffer);
-  }
   try {
+    const fileBuffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+    const transfer: Transferable[] = [fileBuffer];
+    let coverPayload: { ext: string; mime: string; buffer: ArrayBuffer } | null = null;
+    if (cover && cover.data.byteLength > 0) {
+      const ext = cover.name.toLowerCase().endsWith('.png') ? 'png' : 'jpg';
+      const buffer = cover.data.buffer.slice(
+        cover.data.byteOffset,
+        cover.data.byteOffset + cover.data.byteLength,
+      ) as ArrayBuffer;
+      coverPayload = { ext, mime: ext === 'png' ? 'image/png' : 'image/jpeg', buffer };
+      transfer.push(buffer);
+    }
     peer.source.postMessage(
       {
         type: 'ytdlp:result',
@@ -707,8 +709,19 @@ function sendEmbedResult(data: Uint8Array, plan: DownloadPlan, info: YtInfo, cov
       peer.origin,
       transfer,
     );
+    embedPeer = null;
   } catch (error) {
     appendLog('app', `Embed result delivery failed: ${String(error)}`);
+    // Never leave the parent waiting forever.
+    try {
+      peer.source.postMessage(
+        { type: 'ytdlp:error', requestId: peer.requestId, title: 'Download failed', detail: 'Could not hand the file to the page.' },
+        peer.origin,
+      );
+    } catch {
+      /* parent gone */
+    }
+    if (embedPeer === peer) embedPeer = null;
   }
 }
 
@@ -965,7 +978,8 @@ async function startDownload(): Promise<void> {
         if (token.canceled) throw new CancelledError();
         if (!cover) appendLog('app', 'Thumbnail unavailable; writing tags without cover.');
       }
-      coverForResult = cover;
+      // ffmpeg takes ownership of the cover buffer; keep a copy for the embed reply.
+      coverForResult = cover && embedPeer ? { name: cover.name, data: cover.data.slice() } : null;
       const metadata = plan.embedMetadata
         ? { title: info.title ?? '', artist: info.channel || info.uploader || '', coverName: cover?.name }
         : undefined;
@@ -1038,7 +1052,7 @@ function cancelRun(): void {
 window.addEventListener('message', (event) => {
   if (!isEmbedOrigin(event.origin) || !event.source) return;
   const data = event.data as
-    | { type?: unknown; requestId?: unknown; url?: unknown; format?: unknown; quality?: unknown }
+    | { type?: unknown; requestId?: unknown; url?: unknown; format?: unknown; quality?: unknown; cookies?: unknown }
     | null;
   if (!data || typeof data !== 'object') return;
 
@@ -1063,6 +1077,14 @@ window.addEventListener('message', (event) => {
         event.origin,
       );
       return;
+    }
+    // Optional cookies.txt text supplied by the trusted parent page (Chartools).
+    // They stay in this iframe's memory for this job and are never displayed.
+    if (typeof data.cookies === 'string' && data.cookies.trim() && data.cookies !== cookiesText) {
+      cookiesText = data.cookies;
+      cookiesRejected = false;
+      runtime.terminate();
+      appendLog('app', 'Cookies received from the embedding page.');
     }
     embedPeer = { origin: event.origin, source: event.source as Window, requestId };
     void runAuto(auto);

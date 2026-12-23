@@ -232,10 +232,12 @@ Unduck leaves `/` unencoded when substituting `{{{s}}}` (`https%3A//youtu.be/ID`
 
 `?embed=1` is used by the Chartools project (`/Projects/mania-bridge`). Inside an iframe the page posts
 `{type:'ytdlp:ready'}` to the parent (only `chartools.lunai.monster`, `chartools.gustavocluna81.workers.dev` and
-localhost origins are accepted), then handles `{type:'ytdlp:start', requestId, url, format:'mp3'|'mp4', quality}` and
-answers with `ytdlp:progress`, `ytdlp:result` (audio bytes, title/artist, cover art; buffers are transferred) or
-`ytdlp:error`. `{type:'ytdlp:cancel', requestId}` cancels the job. In embed mode nothing is auto-saved and no download
-link is clicked: the embedding page receives the file directly and removes the iframe when done.
+localhost origins are accepted), then handles
+`{type:'ytdlp:start', requestId, url, format:'mp3'|'mp4', quality, cookies?}` (optional `cookies` is the text of a
+cookies.txt, kept in memory only) and answers with `ytdlp:progress`, `ytdlp:result` (audio bytes, title/artist, cover
+art; buffers are transferred) or `ytdlp:error`. `{type:'ytdlp:cancel', requestId}` cancels the job. In embed mode
+nothing is auto-saved and no download link is clicked: the embedding page receives the file directly and removes the
+iframe when done.
 
 ## Bot check
 
