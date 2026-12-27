@@ -922,8 +922,8 @@ function resetProgress(): void {
   resetItemProgress();
 }
 
-/** Two to four extra yt-dlp runtimes for M4A playlists, capped by cores and RAM. */
-function computeM4aPoolSize(itemCount: number): number {
+/** Parallel playlist workers: up to 8 with the Go backend, otherwise 2-4 light M4A slots, capped by cores/RAM. */
+function computePlaylistPoolSize(itemCount: number): number {
   const cores = navigator.hardwareConcurrency || 4;
   const memoryGb = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
   let size = Math.min(4, Math.max(1, cores - 1));
@@ -1361,8 +1361,9 @@ async function downloadParts(
 
     const file = await downloadFormat(ytdlp, info, plan.formatIds[index]!, {
       isCancelled: () => token.canceled,
-      // Backend asks the server to extract the audio track (muxed MP4 fallback).
+      // Backend asks the server to extract/encode the audio itself.
       audioOnly: plan.copyOnly === true && plan.extractAudio === true,
+      mp3Bitrate: plan.kind === 'audio' && !plan.copyOnly ? (plan.mp3Bitrate ?? 192) : undefined,
       onRetry: (attempt, retries) => {
         appendLog('app', `Download refused (403/bot check); retrying with a fresh extraction (${attempt}/${retries})`);
         downloadDetail.textContent = `${prefix}Retrying with a fresh extraction (${attempt}/${retries})…`;
@@ -1470,8 +1471,20 @@ async function convertParts(
     }
   } else {
     const audio = parts[0]!;
-    const inputName = `audio.${extOf(audio.name, 'm4a')}`;
     const kbps = plan.mp3Bitrate ?? 192;
+    // Go backend jobs already return a finished MP3 (yt-dlp -x with native
+    // ffmpeg, tags and cover): nothing for ffmpeg.wasm to do here.
+    const alreadyMp3 = /\.mp3$/i.test(audio.name) || audio.mimeType === 'audio/mpeg';
+    if (alreadyMp3) {
+      output = audio.data;
+      setBar(convertBar, convertFill, 1, 'done');
+      convertPercent.textContent = '100%';
+      convertDetail.textContent = `${prefix}MP3 ${kbps} kbps encoded on the server.`;
+      progressAnnounce.textContent = 'Conversion finished. File ready.';
+      postEmbedProgress('convert', 1);
+      return { data: output, embedCover };
+    }
+    const inputName = `audio.${extOf(audio.name, 'm4a')}`;
     beginConversion(conversionLabel);
 
     // Optional MP3 metadata: ID3 title/artist + the video thumbnail as cover art.
@@ -1646,9 +1659,12 @@ async function startPlaylistDownload(): Promise<void> {
   const totalDuration = selected.reduce((sum, item) => sum + (item.duration ?? 0), 0);
   const estimatedBytes =
     kind === 'audio' && allDurations && totalDuration > 0 ? Math.round((kbps * 1000 * totalDuration) / 8) : null;
-  // M4A (copy) is the only mode where parallelism pays off without CPU limits:
-  // add extra yt-dlp Workers when there are enough items and resources.
-  const poolSize = kind === 'copy' && selected.length >= 4 ? computeM4aPoolSize(selected.length) : 1;
+  // Parallel playlist: the native Go backend runs many server-side yt-dlp +
+  // ffmpeg jobs at once for every mode (MP3, MP4 and M4A). In browser-only
+  // Pyodide mode the pool stays limited to M4A copy (2-4 lightweight Workers).
+  const backendWorkers = getBackendMaxWorkers();
+  const poolEligible = (kind === 'copy' && selected.length >= 4) || (backendWorkers > 0 && selected.length >= 2);
+  const poolSize = poolEligible ? computePlaylistPoolSize(selected.length) : 1;
 
   const confirmed = await confirmPlaylistDownload({
     count: selected.length,
@@ -1663,7 +1679,7 @@ async function startPlaylistDownload(): Promise<void> {
   if (!confirmed || busy) return;
 
   if (poolSize > 1) {
-    const ran = await startParallelM4aPlaylist(selected, poolSize, config);
+    const ran = await startParallelPlaylist(selected, poolSize, config, kind, kbps, videoTarget);
     if (ran) return;
     appendLog('app', 'Parallel workers unavailable; using the sequential playlist flow.');
   }
@@ -1876,19 +1892,24 @@ function updatePoolWorker(
 }
 
 /**
- * Runs a selected playlist in M4A copy mode across `poolSize` independent
- * yt-dlp runtimes (each its own Web Worker / Pyodide instance). One item per
- * worker at a time, next item taken from the shared queue as soon as one
- * finishes. Returns false only when the pool could not even start, so the
- * caller can fall back to the sequential pipeline.
+ * Runs a selected playlist across `poolSize` independent queue slots. With
+ * the Go backend every slot drives native server jobs, so up to `maxWorkers`
+ * items download, convert and finish at the same time (MP3, MP4 and M4A).
+ * In browser-only Pyodide mode it is used for M4A copy playlists (each slot
+ * has its own Pyodide Worker). Returns false only when the pool could not
+ * even start, so the caller can fall back to the sequential pipeline.
  */
-async function startParallelM4aPlaylist(
+async function startParallelPlaylist(
   selected: PlaylistItemState[],
   poolSize: number,
   config: ProxyConfig,
+  kind: Kind,
+  kbps: Mp3Bitrate,
+  videoTarget: string | null,
 ): Promise<boolean> {
   const total = selected.length;
   if (poolSize <= 1 || total === 0) return false;
+  const embedMetadata = metadataCheck.checked;
 
   clearError();
   hideCanceled();
@@ -1993,107 +2014,113 @@ async function startParallelM4aPlaylist(
       });
       if (isStopped()) throw new CancelledError();
 
-      const source = pickAudioCopySource(info);
-      if (!source) throw new UserError('Format unavailable', 'No downloadable original audio for this video.');
-      const plan = buildCopyAudioPlan(info, source);
-      updatePoolWorker(worker, {
-        detail: `${prefix}Downloading original audio (${source.ext === 'm4a' ? 'AAC' : 'WebM/Opus'})…`,
-        ratio: null,
-        state: 'running',
-      });
+      let plan: DownloadPlan | null = null;
+      if (kind === 'copy') {
+        const source = pickAudioCopySource(info);
+        if (source) plan = buildCopyAudioPlan(info, source);
+      } else if (kind === 'audio') {
+        const source = pickMp3Source(info);
+        if (source) plan = buildMp3Plan(info, source, kbps, embedMetadata);
+      } else {
+        const options = pickMp4Options(info);
+        const option = options[mp4IndexFor(options, videoTarget)];
+        if (option) plan = buildMp4Plan(info, option);
+      }
+      if (!plan) throw new UserError('Format unavailable', 'No downloadable format for this video.');
+      const chosenPlan = plan;
 
-      const file = await downloadFormat(ytdlp, info, plan.formatIds[0]!, {
-        isCancelled: isStopped,
-        onRetry: (attempt, retries) => {
-          if (isStopped()) return;
-          appendLog(
-            'app',
-            `Download refused (403/bot check) on item ${index + 1}; retrying with a fresh extraction (${attempt}/${retries})`,
-          );
-          updatePoolWorker(worker, {
-            detail: `${prefix}Retrying with a fresh extraction (${attempt}/${retries})…`,
-            ratio: null,
-            state: 'running',
-          });
-        },
-        onProgress: (event) => {
-          if (isStopped() || event.type !== 'download') return;
-          if (event.status === 'finished') {
-            updatePoolWorker(worker, {
-              pct: formatPercent(1),
-              detail: `${prefix}Downloaded${event.downloadedBytes ? ` · ${formatBytes(event.downloadedBytes)}` : ''}`,
-              ratio: 1,
-              state: 'running',
-            });
-            return;
-          }
-          if (event.status !== 'downloading') return;
-          const { downloadedBytes, totalBytes, speed, eta } = event;
-          const ratio =
-            totalBytes !== null && totalBytes > 0 && downloadedBytes !== null
-              ? Math.min(1, Math.max(0, downloadedBytes / totalBytes))
-              : null;
-          const pieces = [
-            `${prefix}Downloaded`,
-            totalBytes !== null && downloadedBytes !== null
-              ? `${formatBytes(downloadedBytes)} of ${formatBytes(totalBytes)}`
-              : downloadedBytes !== null
-                ? formatBytes(downloadedBytes)
-                : '',
-            speed ? `${formatBytes(speed)}/s` : '',
-            eta ? `${formatEta(eta)} left` : '',
-          ].filter(Boolean);
-          updatePoolWorker(worker, {
-            pct: ratio === null ? '…' : formatPercent(ratio),
-            detail: pieces.join(' · '),
-            ratio,
-            state: 'running',
-          });
-        },
-      });
-
-      let data: Uint8Array = file.data;
-      if (plan.extractAudio) {
+      const totalParts = chosenPlan.formatIds.length;
+      const parts: BrowserFile[] = [];
+      const verb =
+        kind === 'copy'
+          ? 'Downloading original audio'
+          : kind === 'audio'
+            ? `Downloading audio (MP3 ${kbps} kbps)`
+            : 'Downloading video';
+      for (let partIndex = 0; partIndex < totalParts; partIndex++) {
+        const partLabel =
+          totalParts > 1
+            ? `Part ${partIndex + 1}/${totalParts}${chosenPlan.kind === 'video' ? (partIndex === 0 ? ' video' : ' audio') : ''} · `
+            : '';
         updatePoolWorker(worker, {
-          pct: '…',
-          detail: `${prefix}Extracting the original audio (no re-encode)…`,
+          pct: partIndex === 0 ? '…' : `${partIndex}/${totalParts}`,
+          detail: `${prefix}${partLabel}${verb}…`,
           ratio: null,
           state: 'running',
         });
-        const inputName = `input.${extOf(file.name, 'mp4')}`;
-        // One ffmpeg worker is shared by every pool worker; only extraction
-        // (progressive-MP4 fallback) touches it, so serialize those jobs.
-        data = await runConverterExclusive(() =>
-          converter.run({
-            inputs: [{ name: inputName, data: file.data }],
-            args: extractAudioArgs(inputName, 'output.m4a'),
-            outputName: 'output.m4a',
-            durationSeconds: info.duration ?? null,
-            onProgress: (progress) => {
-              if (isStopped()) return;
-              updatePoolWorker(worker, {
-                pct: progress.ratio === null ? '…' : formatPercent(progress.ratio),
-                detail: `${prefix}Extracting original audio (no re-encode)…`,
-                ratio: progress.ratio,
-                state: 'running',
-              });
-            },
-          }),
-        );
+
+        const file = await downloadFormat(ytdlp, info, chosenPlan.formatIds[partIndex]!, {
+          isCancelled: isStopped,
+          audioOnly: chosenPlan.copyOnly === true && chosenPlan.extractAudio === true,
+          mp3Bitrate:
+            chosenPlan.kind === 'audio' && !chosenPlan.copyOnly ? (chosenPlan.mp3Bitrate ?? kbps) : undefined,
+          onRetry: (attempt, retries) => {
+            if (isStopped()) return;
+            appendLog(
+              'app',
+              `Download refused (403/bot check) on item ${index + 1}; retrying with a fresh extraction (${attempt}/${retries})`,
+            );
+            updatePoolWorker(worker, {
+              detail: `${prefix}${partLabel}Retrying with a fresh extraction (${attempt}/${retries})…`,
+              ratio: null,
+              state: 'running',
+            });
+          },
+          onProgress: (event) => {
+            if (isStopped() || event.type !== 'download') return;
+            if (event.status !== 'downloading') return;
+            const { downloadedBytes, totalBytes, speed, eta } = event;
+            const partRatio =
+              totalBytes !== null && totalBytes > 0 && downloadedBytes !== null
+                ? Math.min(1, Math.max(0, downloadedBytes / totalBytes))
+                : null;
+            const overall = (partIndex + (partRatio ?? 0)) / totalParts;
+            const pieces = [
+              `${prefix}${partLabel}Downloaded`,
+              totalBytes !== null && downloadedBytes !== null
+                ? `${formatBytes(downloadedBytes)} of ${formatBytes(totalBytes)}`
+                : downloadedBytes !== null
+                  ? formatBytes(downloadedBytes)
+                  : '',
+              speed ? `${formatBytes(speed)}/s` : '',
+              eta ? `${formatEta(eta)} left` : '',
+            ].filter(Boolean);
+            updatePoolWorker(worker, {
+              pct: partRatio === null ? '…' : formatPercent(overall),
+              detail: pieces.join(' · '),
+              ratio: partRatio === null ? null : overall,
+              state: 'running',
+            });
+          },
+        });
+        parts.push(file);
       }
       if (isStopped()) throw new CancelledError();
 
-      const blob = new Blob([data as BlobPart], { type: plan.mimeType });
-      const entry = { name: plan.fileName, url: URL.createObjectURL(blob) };
+      updatePoolWorker(worker, {
+        pct: '…',
+        detail: `${prefix}${
+          kind === 'audio' ? 'Encoding MP3' : kind === 'copy' ? 'Extracting audio' : 'Merging MP4'
+        }…`,
+        ratio: null,
+        state: 'running',
+      });
+      // convertParts finishes instantly for server-ready files (.mp3/.m4a or
+      // muxed MP4) and serializes real ffmpeg.wasm work on the shared converter.
+      const result = await runConverterExclusive(() => convertParts(info, chosenPlan, parts, token, prefix));
+      if (isStopped()) throw new CancelledError();
+
+      const blob = new Blob([result.data as BlobPart], { type: chosenPlan.mimeType });
+      const entry = { name: chosenPlan.fileName, url: URL.createObjectURL(blob) };
       playlistResultUrls.push(entry);
       // Each file gets its own Save link; the whole set is zipped once at the end.
       addPlaylistResultRow(entry);
-      done.push({ name: plan.fileName, blob });
-      worker.lastName = plan.fileName;
-      appendLog('app', `Playlist item ${index + 1} done (worker ${worker.id}): ${plan.fileName}`);
+      done.push({ name: chosenPlan.fileName, blob });
+      worker.lastName = chosenPlan.fileName;
+      appendLog('app', `Playlist item ${index + 1} done (worker ${worker.id}): ${chosenPlan.fileName}`);
       updatePoolWorker(worker, {
         pct: formatPercent(1),
-        detail: `${prefix}${plan.fileName}`,
+        detail: `${prefix}${chosenPlan.fileName}`,
         ratio: 1,
         state: 'done',
       });

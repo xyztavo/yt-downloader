@@ -178,16 +178,20 @@ func TestOrderedStrategiesCachedFirst(t *testing.T) {
 }
 
 func TestAudioOnlyJobFlag(t *testing.T) {
-	j := newJob("id", "https://www.youtube.com/watch?v=abc", "18", "", true, t.TempDir())
+	j := newJob("id", "https://www.youtube.com/watch?v=abc", "18", "", true, 0, t.TempDir())
 	if !j.AudioOnly {
 		t.Error("newJob should keep AudioOnly=true")
 	}
 	var req jobRequest
-	if err := json.Unmarshal([]byte(`{"url":"https://www.youtube.com/watch?v=abc","format":"18","audioOnly":true}`), &req); err != nil {
+	if err := json.Unmarshal([]byte(`{"url":"https://www.youtube.com/watch?v=abc","format":"18","audioOnly":true,"mp3Bitrate":192}`), &req); err != nil {
 		t.Fatal(err)
 	}
-	if !req.AudioOnly || req.Format != "18" {
+	if !req.AudioOnly || req.Format != "18" || req.MP3Bitrate != 192 {
 		t.Errorf("decoded request = %+v", req)
+	}
+	mp3Job := newJob("id2", "https://www.youtube.com/watch?v=abc", "140", "", false, 320, t.TempDir())
+	if mp3Job.MP3Bitrate != 320 || mp3Job.AudioOnly {
+		t.Errorf("mp3 job = %+v", mp3Job)
 	}
 }
 

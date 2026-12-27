@@ -112,3 +112,40 @@ describe('Go backend audio-only jobs (M4A fallback)', () => {
     expect(files[0]).toMatchObject({ name: 'BELLAKEO audio.m4a', mimeType: 'audio/mp4' });
   });
 });
+
+
+describe('Go backend server-side MP3', () => {
+  it('sends mp3Bitrate and accepts a finished .mp3 from the server', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+      if (url.endsWith('/api/jobs')) {
+        bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ id: 'job-mp3' }), { status: 200 });
+      }
+      if (url.endsWith('/api/jobs/job-mp3/events')) {
+        return new Response(
+          `${JSON.stringify({ type: 'done', name: 'Song [id].mp3', mimeType: 'audio/mpeg', size: 4 })}\n`,
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/api/jobs/job-mp3/file')) {
+        return new Response(new Uint8Array([1, 1, 1, 1]), { status: 200 });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const runtime = new YtDlpRuntime(() => undefined);
+    const ytdlp = await runtime.get({ url: 'http://go.test:8787/', key: 'k' }, '');
+    const files = await ytdlp.download(
+      { id: 'abc123', webpage_url: 'https://www.youtube.com/watch?v=abc123' } as unknown as string,
+      { format: '18', noplaylist: true, mp3Bitrate: 192 } as never,
+      {},
+    );
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({ format: '18', mp3Bitrate: 192 });
+    expect(files[0]).toMatchObject({ name: 'Song [id].mp3', mimeType: 'audio/mpeg' });
+  });
+});

@@ -39,10 +39,13 @@ type Job struct {
 	// AudioOnly makes the job extract just the audio track (ffmpeg -c:a copy)
 	// into an .m4a before streaming, instead of sending the whole muxed video.
 	AudioOnly bool
-	tempDir   string
-	ctx       context.Context
-	cancel    context.CancelFunc
-	createdAt time.Time
+	// MP3Bitrate > 0 asks yt-dlp to extract/encode MP3 (with metadata/cover)
+	// natively on the server, so the browser receives a finished .mp3.
+	MP3Bitrate int
+	tempDir    string
+	ctx        context.Context
+	cancel     context.CancelFunc
+	createdAt  time.Time
 
 	mu         sync.Mutex
 	cond       *sync.Cond
@@ -56,18 +59,19 @@ type Job struct {
 	fileSize   int64
 }
 
-func newJob(id, rawURL, format, cookies string, audioOnly bool, tempDir string) *Job {
+func newJob(id, rawURL, format, cookies string, audioOnly bool, mp3Bitrate int, tempDir string) *Job {
 	ctx, cancel := context.WithCancel(context.Background())
 	j := &Job{
-		ID:        id,
-		URL:       rawURL,
-		Format:    format,
-		Cookies:   cookies,
-		AudioOnly: audioOnly,
-		tempDir:   tempDir,
-		ctx:       ctx,
-		cancel:    cancel,
-		createdAt: time.Now(),
+		ID:         id,
+		URL:        rawURL,
+		Format:     format,
+		Cookies:    cookies,
+		AudioOnly:  audioOnly,
+		MP3Bitrate: mp3Bitrate,
+		tempDir:    tempDir,
+		ctx:        ctx,
+		cancel:     cancel,
+		createdAt:  time.Now(),
 	}
 	j.cond = sync.NewCond(&j.mu)
 	return j
@@ -181,12 +185,12 @@ func randomID() string {
 	return hex.EncodeToString(buf[:])
 }
 
-func (s *Server) startJob(rawURL, format, cookies string, audioOnly bool) (*Job, error) {
+func (s *Server) startJob(rawURL, format, cookies string, audioOnly bool, mp3Bitrate int) (*Job, error) {
 	tempDir, err := os.MkdirTemp("", "yt-job-*")
 	if err != nil {
 		return nil, err
 	}
-	j := newJob(randomID(), rawURL, format, cookies, audioOnly, tempDir)
+	j := newJob(randomID(), rawURL, format, cookies, audioOnly, mp3Bitrate, tempDir)
 	s.jobs.mu.Lock()
 	s.jobs.jobs[j.ID] = j
 	s.jobs.mu.Unlock()
@@ -415,6 +419,15 @@ func (s *Server) downloadAttempt(j *Job, st strategy, attemptDir, cookiePath str
 	}
 	if st.Client != "" {
 		args = append(args, "--extractor-args", "youtube:player_client="+st.Client)
+	}
+	if j.MP3Bitrate > 0 {
+		// Native yt-dlp postprocessing: extracts audio, encodes MP3 with
+		// libmp3lame and embeds ID3 metadata + the video thumbnail as cover.
+		args = append(args,
+			"-x", "--audio-format", "mp3",
+			"--audio-quality", strconv.Itoa(j.MP3Bitrate)+"K",
+			"--embed-metadata", "--embed-thumbnail",
+		)
 	}
 	outTemplate := filepath.Join(attemptDir, "%(title).120B [%(id)s].%(ext)s")
 	args = append(args, "-f", j.Format, "-o", outTemplate, "--", j.URL)

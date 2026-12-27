@@ -248,12 +248,18 @@ export function pickMp3Source(info: Pick<YtInfo, 'formats' | 'duration'>): Mp3So
     };
   }
 
+  // Only the audio track matters for MP3, so when no audio-only stream exists
+  // (e.g. the web_embedded fallback returns muxed HLS/progressive MP4s up to
+  // 1080p) prefer AAC-LC and the smallest muxed stream carrying it instead of
+  // downloading the biggest video just to throw its video track away.
   const progressive = formats
     .filter((format) => isProgressive(format) && hasCodec(format.acodec))
-    .sort(
-      (a, b) =>
-        (positive(b.tbr) ?? 0) - (positive(a.tbr) ?? 0) || a.format_id.localeCompare(b.format_id),
-    );
+    .sort((a, b) => {
+      const aLc = /^mp4a\.40\.2/i.test(a.acodec ?? '') ? 0 : 1;
+      const bLc = /^mp4a\.40\.2/i.test(b.acodec ?? '') ? 0 : 1;
+      if (aLc !== bLc) return aLc - bLc;
+      return (positive(a.tbr) ?? 0) - (positive(b.tbr) ?? 0) || a.format_id.localeCompare(b.format_id);
+    });
   if (progressive[0]) {
     return {
       format: progressive[0],

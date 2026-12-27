@@ -225,6 +225,8 @@ class RemoteYtDlp {
     if (!format) throw new UserError('Download failed', 'No format was selected for the backend download.');
     const onProgress = downloadOptions.onProgress;
     const audioOnly = (options as { audioOnly?: unknown }).audioOnly === true;
+    const rawBitrate = (options as { mp3Bitrate?: unknown }).mp3Bitrate;
+    const mp3Bitrate = typeof rawBitrate === 'number' && Number.isFinite(rawBitrate) && rawBitrate > 0 ? Math.round(rawBitrate) : 0;
 
     const createController = this.track();
     let jobID = '';
@@ -232,7 +234,13 @@ class RemoteYtDlp {
       const res = await fetch(`${this.base}/api/jobs`, {
         method: 'POST',
         headers: this.headers({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ url, format, cookies: this.cookies, audioOnly: audioOnly || undefined }),
+        body: JSON.stringify({
+          url,
+          format,
+          cookies: this.cookies,
+          audioOnly: audioOnly || undefined,
+          mp3Bitrate: mp3Bitrate || undefined,
+        }),
         signal: createController.signal,
       });
       if (!res.ok) throw await this.responseError(res);
@@ -332,6 +340,14 @@ class RemoteYtDlp {
     }
     } finally {
       this.activeJobs.delete(jobID);
+    // Ask the server to drop the job's temp files now instead of waiting for
+    // its 10-minute cleanup loop (matters for long playlists: 13 MB source +
+    // output per item).
+    void fetch(`${this.base}/api/jobs/${encodeURIComponent(jobID)}`, {
+      method: 'DELETE',
+      headers: this.headers(),
+      keepalive: true,
+    }).catch(() => undefined);
     }
   }
 }
@@ -545,6 +561,12 @@ export interface DownloadOptions {
    * streaming it to the browser, instead of sending the whole video.
    */
   audioOnly?: boolean;
+  /**
+   * Backend only (Go server): encode MP3 natively on the server (yt-dlp -x
+   * with ffmpeg/libmp3lame, ID3 tags and thumbnail) and stream the finished
+   * .mp3, so the browser never runs its ffmpeg.wasm encoder.
+   */
+  mp3Bitrate?: number;
 }
 
 /**
@@ -568,13 +590,16 @@ export async function downloadFormat(
   for (let attempt = 1; ; attempt++) {
     if (options.isCancelled()) throw new CancelledError();
     try {
-      const requestOptions: YtDlpJsonOptions & { audioOnly?: boolean } = {
+      const requestOptions: YtDlpJsonOptions & { audioOnly?: boolean; mp3Bitrate?: number } = {
         format: formatId,
         noplaylist: true,
         fixup: 'never',
         outtmpl: '%(title).120B [%(id)s].%(ext)s',
       };
-      if (options.audioOnly && ytdlp instanceof RemoteYtDlp) requestOptions.audioOnly = true;
+      if (ytdlp instanceof RemoteYtDlp) {
+        if (options.audioOnly) requestOptions.audioOnly = true;
+        if (options.mp3Bitrate) requestOptions.mp3Bitrate = options.mp3Bitrate;
+      }
       const files = await ytdlp.download(
         (attempt === 1 ? info : videoUrl) as unknown as string | Record<string, unknown>,
         requestOptions,

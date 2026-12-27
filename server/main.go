@@ -139,10 +139,11 @@ func (s *Server) handleExtract(w http.ResponseWriter, r *http.Request) {
 }
 
 type jobRequest struct {
-	URL       string `json:"url"`
-	Format    string `json:"format"`
-	Cookies   string `json:"cookies"`
-	AudioOnly bool   `json:"audioOnly"`
+	URL        string `json:"url"`
+	Format     string `json:"format"`
+	Cookies    string `json:"cookies"`
+	AudioOnly  bool   `json:"audioOnly"`
+	MP3Bitrate int    `json:"mp3Bitrate"`
 }
 
 var formatIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.+-]{1,64}$`)
@@ -163,7 +164,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Invalid format id")
 		return
 	}
-	job, err := s.startJob(strings.TrimSpace(req.URL), req.Format, req.Cookies, req.AudioOnly)
+	if req.MP3Bitrate < 0 || req.MP3Bitrate > 320 {
+		writeJSONError(w, http.StatusBadRequest, "Invalid mp3Bitrate")
+		return
+	}
+	job, err := s.startJob(strings.TrimSpace(req.URL), req.Format, req.Cookies, req.AudioOnly, req.MP3Bitrate)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return

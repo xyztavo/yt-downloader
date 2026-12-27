@@ -259,6 +259,33 @@ describe('original audio (copy, no conversion)', () => {
     expect(plan.needsConversion).toBe(true);
   });
 
+  it('MP3 fallback picks the smallest AAC-LC muxed stream instead of the biggest video', () => {
+    const heAac144: YtFormat = format({
+      format_id: '91',
+      vcodec: 'avc1.4D400C',
+      acodec: 'mp4a.40.5',
+      height: 144,
+      tbr: 136,
+    });
+    const hls1080: YtFormat = format({
+      format_id: '96',
+      vcodec: 'avc1.640028',
+      acodec: 'mp4a.40.2',
+      height: 1080,
+      tbr: 3403,
+    });
+    const progressive360: YtFormat = format({
+      format_id: '18',
+      vcodec: 'avc1.42001E',
+      acodec: 'mp4a.40.2',
+      height: 360,
+      tbr: 445,
+      filesize: 13_044_295,
+    });
+    const source = pickMp3Source(infoWith([hls1080, heAac144, progressive360]));
+    expect(source).toMatchObject({ format: { format_id: '18' }, fromVideo: true });
+  });
+
   it('falls back to extracting AAC from a progressive MP4 when no audio-only stream exists', () => {
     const info = infoWith([PROGRESSIVE_360, H264_720]);
     const source = pickAudioCopySource(info);

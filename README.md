@@ -36,8 +36,12 @@ Browser (static Vite + TypeScript)
 - MP4 is always stream copy. Only direct https formats in an `mp4` container are eligible: H.264/AV1/VP9 video + AAC
   in `m4a`, or a progressive MP4 that already has both. HLS (`m3u8_native`) is excluded. Per height, H.264 + AAC wins;
   AV1 only appears where H.264 does not exist (usually 1440p and 2160p) and is labelled as such.
-- MP3 uses the highest-bitrate audio-only stream as source (falls back to the best progressive MP4). The
-  "Metadata + thumbnail" checkbox (on by default) embeds ID3 title/artist tags and the video thumbnail as cover art.
+- MP3 uses the highest-bitrate audio-only stream as source. When only muxed streams exist (the `web_embedded`
+  fallback returns 144p–1080p HLS/progressive MP4s), it prefers AAC-LC from the smallest muxed stream (~13 MB for
+  4 min instead of ~100+ MB) since only the audio track is used. The "Metadata + thumbnail" checkbox (on by default)
+  embeds ID3 title/artist tags and the video thumbnail as cover art. With the Go backend the MP3 encode runs natively
+  on the server (`mp3Bitrate` in `POST /api/jobs`: yt-dlp `-x` + ffmpeg/libmp3lame + metadata + cover), so the browser
+  receives a finished `.mp3` and never runs ffmpeg.wasm for playlists.
 - **M4A (original audio, no MP3 encoding):** copies the audio stream as-is — AAC in `.m4a` (preferred for
   compatibility) or Opus/WebM when no m4a exists. If a video only offers a muxed MP4 (progressive or the
   `web_embedded` HLS fallback), the picker prefers AAC-LC (`mp4a.40.2`) and the smallest video stream that carries
@@ -65,7 +69,7 @@ src/
   errors.ts      error messages
   util.ts        formatting
   types.ts
-tests/           76 unit tests + real YouTube format fixture
+tests/           78 unit tests + real YouTube format fixture
 scripts/
   copy-assets.mjs
   smoke-node.mjs
@@ -149,7 +153,7 @@ npm run app                         # npm run build + embed dist into server/ui 
 ## Tests
 
 ```bash
-npm test                           # 76 unit tests
+npm test                           # 78 unit tests
 npm run typecheck
 npm run test:server                # Go unit tests
 (cd proxy && npm test)             # 12 proxy tests
@@ -308,14 +312,15 @@ has both `v` and `list` stays a single video; use the `/playlist?list=` link to 
   The **Playlist** bar shows the current item; the Download and Convert bars show each item's download and
   conversion. Downloading/decoding of item *i+1* starts as soon as item *i* begins converting (yt-dlp and ffmpeg
   run in separate Web Workers), so the next download overlaps the current MP3 encode. Cancel stops both workers.
-- **Parallel M4A (4+ selected videos):** the M4A mode adds a pool of 2–8 yt-dlp workers. With the Go backend
-  (auto-detected), each worker is a lightweight server job (bounded by `MAX_WORKERS`, up to 8) and the browser only
-  receives the finished bytes; in Pyodide fallback each worker is its own Web Worker / Pyodide instance capped at 4
-  by CPU cores and estimated RAM (4 at 16 GB, 3 at 8 GB, 2 at 4 GB). Workers take the next item from a shared queue
-  as soon as they finish, and the Download/Convert bars are replaced by one progress row per worker. A progressive-MP4
-  audio extraction (`-c:a copy`, no re-encode) still shares the single ffmpeg worker, serialized. Cancel terminates
-  every runtime/job; a bot check/429 or 403 stops the other workers immediately and shows the usual error, keeping
-  any files already finished. Fewer than 4 videos (or cores/RAM too low for a pool) uses the sequential pipeline.
+- **Parallel playlists:** with the Go backend, any mode (MP3, MP4 or M4A) with 2+ selected videos runs a pool of up
+  to 8 queue slots; each slot drives native server jobs (bounded by `MAX_WORKERS`), so downloads and conversions of
+  several items happen at the same time and the browser receives finished files. The Download/Convert bars are
+  replaced by one progress row per worker. In browser-only Pyodide mode the pool is M4A-only (4+ videos), with each
+  worker as its own Pyodide instance capped at 4 by CPU cores/RAM (4 at 16 GB, 3 at 8 GB, 2 at 4 GB); MP3/MP4 there
+  use the sequential pipeline (next item downloads while the current one converts). Workers take the next item from a
+  shared queue as soon as they finish. Cancel terminates every runtime/job; a bot check/429 or 403 stops the other
+  workers immediately and shows the usual error, keeping any files already finished. A single video (or browser mode
+  with fewer items than needed for a pool) uses the sequential pipeline.
 - When the playlist finishes, its files are packed into one **`.zip`** (`Playlist title.zip`, stored without extra
   compression by `client-zip` 2.6.0, ZIP64 when needed) and saved once (the browser may ask to allow the download).
   The **Files ready** list shows the zip first (plus **Save .zip**) and every file with its own Save link; failed
