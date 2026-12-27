@@ -58,6 +58,20 @@
         </div>
       </section>
 
+      <section id="playlist-card" hidden>
+        <div class="playlist-head">
+          <div>
+            <h2 id="playlist-title" class="playlist-title"></h2>
+            <p id="playlist-meta" class="detail"></p>
+          </div>
+          <div class="playlist-tools">
+            <button type="button" id="playlist-all" class="link">All</button>
+            <button type="button" id="playlist-none" class="link">None</button>
+          </div>
+        </div>
+        <ul id="playlist-list" class="playlist-list" aria-label="Playlist videos"></ul>
+      </section>
+
       <section id="options-card" hidden>
         <div class="tabs" role="tablist" aria-label="Output format">
           <button type="button" role="tab" id="tab-video" class="tab" data-kind="video" aria-controls="panel-video" aria-selected="true">
@@ -111,6 +125,20 @@
           <span class="label">Progress</span>
           <button type="button" id="cancel-progress" class="link" hidden>Cancel</button>
         </div>
+        <div class="step" id="playlist-step" hidden>
+          <div class="step-head"><span>Playlist</span><span id="playlist-percent" class="muted"></span></div>
+          <div
+            class="bar"
+            id="playlist-bar"
+            role="progressbar"
+            aria-label="Playlist progress"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <span id="playlist-fill"></span>
+          </div>
+          <p id="playlist-detail" class="detail"></p>
+        </div>
         <div class="step">
           <div class="step-head"><span>Download</span><span id="download-percent" class="muted"></span></div>
           <div
@@ -148,6 +176,15 @@
           <p id="result-meta" class="muted"></p>
         </div>
         <a id="result-link" class="link" download>Save again</a>
+      </section>
+
+      <section id="playlist-result-card" hidden>
+        <div class="progress-head">
+          <span class="label">Files ready</span>
+          <button type="button" id="playlist-save-all" class="link">Save all</button>
+        </div>
+        <ul id="playlist-result-list" class="playlist-results"></ul>
+        <ul id="playlist-result-failed" class="playlist-failed" hidden></ul>
       </section>
 
       <p id="canceled-box" class="muted note" role="status" hidden>Canceled.</p>

@@ -4,11 +4,11 @@
 
 import './style.css';
 
-import type { BrowserFile, YtDlpProgress } from '@project516/yt-dlp-wasm';
+import type { BrowserFile, YtDlp, YtDlpProgress } from '@project516/yt-dlp-wasm';
 
 import { mp3BitrateFor, mp4IndexFor, parseAutoLink, parseInputCommand, type AutoLink } from './autostart';
 import { fetchCover, type CoverImage } from './cover';
-import { CancelledError, UserError, explainError, type ErrorInfo } from './errors';
+import { CancelledError, UserError, explainError, isTransientBotCheck, type ErrorInfo } from './errors';
 import { FfmpegConverter, mp3Args, muxArgs, type ConversionProgress } from './ffmpeg';
 import {
   MP3_BITRATES,
@@ -23,7 +23,13 @@ import {
 } from './formats';
 import type { Mp3Source, Mp4Option, ProxyConfig, YtInfo } from './types';
 import { cleanLogLine, formatBytes, formatDuration, formatEta, formatPercent } from './util';
-import { YtDlpRuntime, downloadFormat, extractInfoWithRetry, proxyUrlProblem } from './ytdlp';
+import {
+  YtDlpRuntime,
+  downloadFormat,
+  extractInfoWithRetry,
+  extractPlaylistWithRetry,
+  proxyUrlProblem,
+} from './ytdlp';
 
 // ---------------------------------------------------------------------------
 // Elements
@@ -52,6 +58,13 @@ const thumb = $<HTMLImageElement>('thumb');
 const mediaTitle = $('media-title');
 const mediaMeta = $('media-meta');
 
+const playlistCard = $('playlist-card');
+const playlistTitle = $('playlist-title');
+const playlistMeta = $('playlist-meta');
+const playlistList = $('playlist-list');
+const playlistAllBtn = $<HTMLButtonElement>('playlist-all');
+const playlistNoneBtn = $<HTMLButtonElement>('playlist-none');
+
 const optionsCard = $('options-card');
 const tabVideo = $<HTMLButtonElement>('tab-video');
 const tabAudio = $<HTMLButtonElement>('tab-audio');
@@ -69,6 +82,11 @@ const cancelBtn = $<HTMLButtonElement>('cancel');
 
 const progressCard = $('progress-card');
 const cancelProgressBtn = $<HTMLButtonElement>('cancel-progress');
+const playlistStep = $('playlist-step');
+const playlistBar = $('playlist-bar');
+const playlistFill = $('playlist-fill');
+const playlistPercent = $('playlist-percent');
+const playlistDetail = $('playlist-detail');
 const downloadBar = $('download-bar');
 const downloadFill = $('download-fill');
 const downloadPercent = $('download-percent');
@@ -83,6 +101,10 @@ const resultCard = $('result-card');
 const resultName = $('result-name');
 const resultMeta = $('result-meta');
 const resultLink = $<HTMLAnchorElement>('result-link');
+const playlistResultCard = $('playlist-result-card');
+const playlistResultList = $('playlist-result-list');
+const playlistResultFailed = $('playlist-result-failed');
+const playlistSaveAllBtn = $<HTMLButtonElement>('playlist-save-all');
 const canceledBox = $('canceled-box');
 
 const logPanel = $<HTMLDetailsElement>('log-panel');
@@ -102,6 +124,7 @@ const saveProxyBtn = $<HTMLButtonElement>('save-proxy');
 const resetProxyBtn = $<HTMLButtonElement>('reset-proxy');
 
 const confirmDialog = $<HTMLDialogElement>('confirm-dialog');
+const confirmTitle = $('confirm-title');
 const confirmDetail = $('confirm-detail');
 const confirmList = $('confirm-list');
 const confirmOk = $<HTMLButtonElement>('confirm-ok');
@@ -142,6 +165,36 @@ let mp3Source: Mp3Source | null = null;
 let currentPlan: DownloadPlan | null = null;
 let activeKind: Kind = 'video';
 let resultUrl: string | null = null;
+
+// Playlist mode: set while a playlist URL is loaded (currentInfo stays null then).
+interface PlaylistItemState {
+  url: string;
+  title: string;
+  duration: number | null;
+  selected: boolean;
+}
+interface PlaylistState {
+  title: string;
+  channel: string;
+  items: PlaylistItemState[];
+}
+let playlist: PlaylistState | null = null;
+let playlistResultUrls: Array<{ name: string; url: string }> = [];
+const MAX_PLAYLIST_ITEMS = 500;
+
+// MP4 target for playlists (per video, since formats differ from video to video).
+const PLAYLIST_MP4_TARGETS: Array<[string, string]> = [
+  ['', 'Best H.264 (per video)'],
+  ['max', 'Highest available (may be AV1)'],
+  ['2160', '2160p or closest below'],
+  ['1440', '1440p or closest below'],
+  ['1080', '1080p or closest below'],
+  ['720', '720p or closest below'],
+  ['480', '480p or closest below'],
+  ['360', '360p or closest below'],
+  ['240', '240p or closest below'],
+  ['144', '144p or closest below'],
+];
 /** cookies.txt text, kept in memory only (never persisted). */
 let cookiesText = '';
 let cookiesSelection = 0;
@@ -356,6 +409,20 @@ function validateVideoUrl(raw: string): string | null {
 // ---------------------------------------------------------------------------
 // Rendering
 
+/** True for a playlist link (youtube.com/playlist?list=… or /watch?list=… without a video). */
+function isPlaylistUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (!/(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(parsed.hostname.toLowerCase().replace(/\.$/, ''))) {
+      return false;
+    }
+    if (!parsed.searchParams.get('list')) return false;
+    return parsed.pathname === '/playlist' || (parsed.pathname === '/watch' && !parsed.searchParams.get('v'));
+  } catch {
+    return false;
+  }
+}
+
 function renderMedia(info: YtInfo): void {
   const channel = info.channel || info.uploader || '';
   mediaTitle.textContent = info.title?.trim() || `Video ${info.id}`;
@@ -402,6 +469,11 @@ function setLargeFileWarning(element: HTMLElement, plan: DownloadPlan): void {
 }
 
 function updatePlanView(): void {
+  if (playlist) {
+    updatePlaylistPlanView();
+    refreshControls();
+    return;
+  }
   if (!currentInfo) {
     currentPlan = null;
     refreshControls();
@@ -445,6 +517,188 @@ function updatePlanView(): void {
   refreshControls();
 }
 
+function selectedPlaylistItems(): PlaylistItemState[] {
+  return playlist ? playlist.items.filter((item) => item.selected) : [];
+}
+
+function updatePlaylistPlanView(): void {
+  if (!playlist) return;
+  const selected = selectedPlaylistItems();
+  const count = selected.length;
+  const knownDuration = selected.reduce((sum, item) => sum + (item.duration ?? 0), 0);
+  const allDurations = count > 0 && selected.every((item) => item.duration !== null);
+  const totalLabel = count === 0 ? 'nothing selected' : allDurations ? formatDuration(knownDuration) : 'duration unknown';
+
+  if (activeKind === 'video') {
+    const target = PLAYLIST_MP4_TARGETS.find(([value]) => value === qualitySelect.value)?.[1] ?? PLAYLIST_MP4_TARGETS[0]![1];
+    const parts = [`${count} video${count === 1 ? '' : 's'} selected`, totalLabel, target, 'MP4 without re-encoding (per video)'];
+    if (qualitySelect.value === 'max') parts.push('AV1 may not play on older players');
+    videoDetail.textContent = parts.join(' · ');
+    videoWarning.hidden = true;
+    videoWarning.textContent = '';
+  } else {
+    const kbps = selectedBitrate();
+    const estimated = allDurations && knownDuration > 0 ? Math.round((kbps * 1000 * knownDuration) / 8) : null;
+    audioDetail.textContent =
+      `${count} audio${count === 1 ? '' : 's'} selected · MP3 ${kbps} kbps · ${totalLabel}` +
+      `${estimated !== null ? ` · ~${formatBytes(estimated)}` : ''}` +
+      `${metadataCheck.checked ? ' · tags + cover' : ''}`;
+    if (estimated !== null && estimated >= LARGE_FILE_BYTES) {
+      audioWarning.hidden = false;
+      audioWarning.textContent = `Large playlist (~${formatBytes(estimated)}): you'll be asked to confirm before downloading. Files are processed one at a time in this tab's memory.`;
+    } else {
+      audioWarning.hidden = true;
+      audioWarning.textContent = '';
+    }
+  }
+}
+
+function populatePlaylistOptions(auto: AutoLink | null): void {
+  if (!playlist) return;
+  qualitySelect.replaceChildren(
+    ...PLAYLIST_MP4_TARGETS.map(([value, label]) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      return option;
+    }),
+  );
+  qualitySelect.value = '';
+  bitrateSelect.value = '192';
+  tabVideo.disabled = false;
+  tabAudio.disabled = false;
+  tabVideo.setAttribute('aria-disabled', 'false');
+  tabAudio.setAttribute('aria-disabled', 'false');
+  activeKind = 'video';
+
+  if (auto) {
+    if (auto.type === 'mp3') {
+      bitrateSelect.value = String(mp3BitrateFor(auto.quality));
+      activeKind = 'audio';
+    } else if (auto.quality) {
+      const digits = /(\d{2,4})/.exec(auto.quality);
+      const target = digits ? digits[1]! : /^(max|best)$/.test(auto.quality) ? 'max' : '';
+      qualitySelect.value = PLAYLIST_MP4_TARGETS.some(([value]) => value === target) ? target : '';
+    }
+  }
+
+  optionsCard.hidden = false;
+  syncTabs();
+  updatePlanView();
+}
+
+function renderPlaylist(data: { title: string; channel: string; entries: Array<{ videoId: string; url: string; title: string; duration: number | null }> }): void {
+  const entries = data.entries.slice(0, MAX_PLAYLIST_ITEMS);
+  const items: PlaylistItemState[] = entries.map((entry) => ({
+    url: entry.url,
+    title: entry.title,
+    duration: entry.duration,
+    selected: true,
+  }));
+  playlist = { title: data.title, channel: data.channel, items };
+  playlistTitle.textContent = data.title;
+  const totalDuration = items.reduce((sum, item) => sum + (item.duration ?? 0), 0);
+  const unknowns = items.filter((item) => item.duration === null).length;
+  const durationLabel = unknowns === items.length ? '' : `${unknowns > 0 ? '≥ ' : ''}${formatDuration(totalDuration)}`;
+  playlistMeta.textContent = [
+    data.channel,
+    `${data.entries.length} video${data.entries.length === 1 ? '' : 's'}${data.entries.length > MAX_PLAYLIST_ITEMS ? ` (first ${MAX_PLAYLIST_ITEMS})` : ''}`,
+    durationLabel,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  playlistList.replaceChildren(
+    ...items.map((item, index) => {
+      const li = document.createElement('li');
+      const label = document.createElement('label');
+      label.className = 'playlist-item';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = item.selected;
+      checkbox.dataset.index = String(index);
+      const number = document.createElement('span');
+      number.className = 'pl-index';
+      number.textContent = `${index + 1}.`;
+      const title = document.createElement('span');
+      title.className = 'pl-title';
+      title.textContent = item.title;
+      const duration = document.createElement('span');
+      duration.className = 'pl-dur';
+      duration.textContent = formatDuration(item.duration);
+      label.append(checkbox, number, title, duration);
+      li.append(label);
+      return li;
+    }),
+  );
+  playlistCard.hidden = false;
+  mediaCard.hidden = true;
+}
+
+function updatePlaylistSelection(index: number, selected: boolean): void {
+  if (!playlist || !playlist.items[index]) return;
+  playlist.items[index]!.selected = selected;
+  updatePlanView();
+}
+
+function setAllPlaylistItems(selected: boolean): void {
+  if (!playlist) return;
+  for (const item of playlist.items) item.selected = selected;
+  for (const input of playlistList.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+    input.checked = selected;
+  }
+  updatePlanView();
+}
+
+function clearPlaylistResults(): void {
+  for (const entry of playlistResultUrls) URL.revokeObjectURL(entry.url);
+  playlistResultUrls = [];
+  playlistResultList.replaceChildren();
+  playlistResultFailed.replaceChildren();
+  playlistResultFailed.hidden = true;
+  playlistResultCard.hidden = true;
+}
+
+function addPlaylistResultRow(entry: { name: string; url: string }): void {
+  const li = document.createElement('li');
+  const name = document.createElement('span');
+  name.className = 'pl-name';
+  name.textContent = entry.name;
+  const link = document.createElement('a');
+  link.className = 'link';
+  link.href = entry.url;
+  link.download = entry.name;
+  link.textContent = 'Save';
+  // Clicking saves just like the browser's normal download; failures are ignored.
+  link.addEventListener('click', () => { /* native anchor download */ });
+  li.append(name, link);
+  playlistResultList.append(li);
+  playlistResultCard.hidden = false;
+  // Try to save each file as soon as it is ready (browsers may ask to allow multiple downloads).
+  try {
+    link.click();
+  } catch {
+    /* the Save link stays available */
+  }
+}
+
+function renderPlaylistOutcome(done: number, failed: Array<{ title: string; error: string }>): void {
+  if (failed.length > 0) {
+    playlistResultFailed.replaceChildren(
+      ...failed.map((item) => {
+        const li = document.createElement('li');
+        li.textContent = `${item.title}: ${item.error}`;
+        return li;
+      }),
+    );
+    playlistResultFailed.hidden = false;
+  }
+  if (done === 0 && failed.length > 0) {
+    playlistResultCard.hidden = true;
+  } else if (done > 0) {
+    playlistResultCard.hidden = false;
+  }
+}
+
 function populateOptions(): void {
   qualitySelect.replaceChildren(
     ...mp4Options.map((option, index) => {
@@ -474,8 +728,8 @@ function populateOptions(): void {
 }
 
 function selectKind(kind: Kind): void {
-  if (kind === 'video' && mp4Options.length === 0) return;
-  if (kind === 'audio' && mp3Source === null) return;
+  if (!playlist && kind === 'video' && mp4Options.length === 0) return;
+  if (!playlist && kind === 'audio' && mp3Source === null) return;
   if (activeKind === kind) return;
   activeKind = kind;
   syncTabs();
@@ -528,7 +782,7 @@ function setBar(bar: HTMLElement, fill: HTMLElement, ratio: number | null, state
   else bar.removeAttribute('aria-valuenow');
 }
 
-function resetProgress(): void {
+function resetItemProgress(): void {
   setBar(downloadBar, downloadFill, null, 'pending');
   downloadPercent.textContent = '';
   downloadDetail.textContent = '';
@@ -536,6 +790,14 @@ function resetProgress(): void {
   convertPercent.textContent = '';
   convertDetail.textContent = '';
   progressAnnounce.textContent = '';
+}
+
+function resetProgress(): void {
+  playlistStep.hidden = true;
+  setBar(playlistBar, playlistFill, null, 'pending');
+  playlistPercent.textContent = '';
+  playlistDetail.textContent = '';
+  resetItemProgress();
 }
 
 function onDownloadProgress(
@@ -620,15 +882,30 @@ function refreshControls(): void {
   analyzeBtn.hidden = analyzing;
   cancelAnalyzeBtn.hidden = !analyzing;
 
-  qualitySelect.disabled = busy || mp4Options.length === 0;
-  bitrateSelect.disabled = busy || mp3Source === null;
-  metadataCheck.disabled = busy || mp3Source === null;
-  tabVideo.disabled = busy || mp4Options.length === 0;
-  tabAudio.disabled = busy || mp3Source === null;
+  const videoAvailable = playlist !== null || mp4Options.length > 0;
+  const audioAvailable = playlist !== null || mp3Source !== null;
+  qualitySelect.disabled = busy || !videoAvailable;
+  bitrateSelect.disabled = busy || !audioAvailable;
+  metadataCheck.disabled = busy || !audioAvailable;
+  tabVideo.disabled = busy || !videoAvailable;
+  tabAudio.disabled = busy || !audioAvailable;
+  playlistAllBtn.disabled = busy;
+  playlistNoneBtn.disabled = busy;
+  playlistSaveAllBtn.disabled = busy;
 
+  const playlistCount = playlist ? selectedPlaylistItems().length : 0;
+  const canDownload = playlist ? playlistCount > 0 : currentPlan !== null;
   downloadBtn.hidden = working;
-  downloadBtn.disabled = busy || currentPlan === null;
-  downloadBtn.textContent = !currentPlan ? 'Download' : currentPlan.kind === 'video' ? 'Download MP4' : 'Download MP3';
+  downloadBtn.disabled = busy || !canDownload;
+  downloadBtn.textContent = playlist
+    ? activeKind === 'audio'
+      ? `Download ${playlistCount} MP3${playlistCount === 1 ? '' : 's'}`
+      : `Download ${playlistCount} MP4${playlistCount === 1 ? '' : 's'}`
+    : !currentPlan
+      ? 'Download'
+      : currentPlan.kind === 'video'
+        ? 'Download MP4'
+        : 'Download MP3';
   cancelBtn.hidden = !working;
   cancelProgressBtn.hidden = !working;
 
@@ -740,11 +1017,17 @@ function resetForNewAnalysis(): void {
   mp4Options = [];
   mp3Source = null;
   currentPlan = null;
+  playlist = null;
   activeKind = 'video';
   optionsCard.hidden = true;
   mediaCard.hidden = true;
+  playlistCard.hidden = true;
+  playlistList.replaceChildren();
+  playlistTitle.textContent = '';
+  playlistMeta.textContent = '';
   progressCard.hidden = true;
   clearResult();
+  clearPlaylistResults();
   resetProgress();
   thumb.removeAttribute('src');
 }
@@ -771,6 +1054,28 @@ async function analyze(rawUrl: string, auto: AutoLink | null = null): Promise<bo
   try {
     const ytdlp = await runtime.get(config, cookiesText);
     if (token.canceled) return false;
+
+    if (isPlaylistUrl(url)) {
+      if (embedPeer) throw new UserError('Playlists are not supported here', 'Paste the link of a single video.');
+      engineText.textContent = 'Loading playlist…';
+      const list = await extractPlaylistWithRetry(ytdlp, url, {
+        isCancelled: () => token.canceled,
+        onRetry: (attempt, retries) => {
+          engineText.textContent = `Bot check. Retrying (${attempt} of ${retries})…`;
+          appendLog('app', `YouTube bot check (playlist); retry ${attempt}/${retries}`);
+        },
+      });
+      if (token.canceled) return false;
+      if (list.entries.length === 0) {
+        throw new UserError('Empty playlist', 'This playlist has no downloadable videos (it may be private or empty).');
+      }
+      appendLog('app', `Playlist: ${list.entries.length} entries`);
+      renderPlaylist(list);
+      populatePlaylistOptions(auto);
+      phase = 'ready';
+      return true;
+    }
+
     engineText.textContent = 'Fetching video info…';
 
     const info = await extractInfoWithRetry(ytdlp, url, {
@@ -834,6 +1139,7 @@ async function analyze(rawUrl: string, auto: AutoLink | null = null): Promise<bo
 
 function confirmLargeDownload(plan: DownloadPlan, bigBytes: number): Promise<boolean> {
   return new Promise((resolve) => {
+    confirmTitle.textContent = 'Large file';
     const items: string[] = [];
     if (plan.downloadBytes !== null) items.push(`Download: ${formatBytes(plan.downloadBytes)}`);
     if (plan.estimatedBytes !== null) items.push(`Output: ${formatBytes(plan.estimatedBytes)}`);
@@ -863,8 +1169,133 @@ function confirmLargeDownload(plan: DownloadPlan, bigBytes: number): Promise<boo
 // ---------------------------------------------------------------------------
 // Download + conversion
 
+interface ItemOutput {
+  data: Uint8Array;
+  embedCover: CoverImage | null;
+}
+
+/**
+ * Downloads one plan (one or two parts), merges / converts it and returns the
+ * final bytes. Updates the Download and Convert bars.
+ */
+async function runSingleItem(ytdlp: YtDlp, info: YtInfo, plan: DownloadPlan, token: RunToken): Promise<ItemOutput> {
+  token.phase = 'download';
+  phase = 'downloading';
+  refreshControls();
+
+  let totalDownloaded = 0;
+  const totalParts = plan.formatIds.length;
+  const parts: BrowserFile[] = [];
+  for (let index = 0; index < totalParts; index++) {
+    if (token.canceled) throw new CancelledError();
+    const partLabel = plan.kind === 'video' && plan.needsConversion ? (index === 0 ? 'video' : 'audio') : '';
+    if (index > 0) {
+      downloadDetail.textContent = `Part ${index + 1}/${totalParts}${partLabel ? ` (${partLabel})` : ''}…`;
+    }
+
+    const file = await downloadFormat(ytdlp, info, plan.formatIds[index]!, {
+      isCancelled: () => token.canceled,
+      onRetry: (attempt, retries) => {
+        appendLog('app', `Download refused (403/bot check); retrying with a fresh extraction (${attempt}/${retries})`);
+        downloadDetail.textContent = `Retrying with a fresh extraction (${attempt}/${retries})…`;
+        postEmbedProgress('download', null);
+      },
+      onProgress: (event) => {
+        if (token.canceled || token.phase !== 'download') return;
+        if (event.type !== 'download') return;
+        if (event.status === 'finished') {
+          totalDownloaded += event.downloadedBytes ?? 0;
+          return;
+        }
+        if (event.status === 'downloading') onDownloadProgress(event, index, totalParts, plan);
+      },
+    });
+    parts.push(file);
+  }
+  if (token.canceled) throw new CancelledError();
+
+  setBar(downloadBar, downloadFill, 1, 'done');
+  downloadPercent.textContent = '100%';
+  downloadDetail.textContent = `Downloaded${totalDownloaded > 0 ? ` · ${formatBytes(totalDownloaded)}` : ''}`;
+  progressAnnounce.textContent = 'Download finished. Starting conversion.';
+
+  token.phase = 'convert';
+  phase = 'converting';
+  refreshControls();
+  if (token.canceled) throw new CancelledError();
+
+  let output: Uint8Array;
+  let embedCover: CoverImage | null = null;
+
+  if (plan.kind === 'video') {
+    if (plan.needsConversion) {
+      const video = parts[0]!;
+      const audio = parts[1]!;
+      const videoName = `video.${extOf(video.name, 'mp4')}`;
+      const audioName = `audio.${extOf(audio.name, 'm4a')}`;
+      beginConversion(plan.conversionLabel);
+      const startedAt = performance.now();
+      output = await converter.run({
+        inputs: [
+          { name: videoName, data: video.data },
+          { name: audioName, data: audio.data },
+        ],
+        args: muxArgs(videoName, audioName, 'output.mp4'),
+        outputName: 'output.mp4',
+        durationSeconds: info.duration ?? null,
+        onProgress: (progress) => onConversionProgress(progress, plan.conversionLabel),
+      });
+      finishConversion('Merged', startedAt);
+    } else {
+      output = parts[0]!.data;
+      setBar(convertBar, convertFill, 1, 'skipped');
+      convertPercent.textContent = '—';
+      convertDetail.textContent = 'No conversion needed: MP4 already has audio.';
+      progressAnnounce.textContent = 'No conversion needed. File ready.';
+      postEmbedProgress('convert', 1);
+    }
+  } else {
+    const audio = parts[0]!;
+    const inputName = `audio.${extOf(audio.name, 'm4a')}`;
+    const kbps = plan.mp3Bitrate ?? 192;
+    beginConversion(plan.conversionLabel);
+
+    // Optional MP3 metadata: ID3 title/artist + the video thumbnail as cover art.
+    let cover: CoverImage | null = null;
+    if (plan.embedMetadata) {
+      cover = await fetchCover(info);
+      if (token.canceled) throw new CancelledError();
+      if (!cover) appendLog('app', 'Thumbnail unavailable; writing tags without cover.');
+    }
+    // ffmpeg takes ownership of the cover buffer; keep a copy for the embed reply.
+    embedCover = cover && embedPeer ? { name: cover.name, data: cover.data.slice() } : null;
+    const metadata = plan.embedMetadata
+      ? { title: info.title ?? '', artist: info.channel || info.uploader || '', coverName: cover?.name }
+      : undefined;
+    const inputs = [{ name: inputName, data: audio.data }];
+    if (cover) inputs.push({ name: cover.name, data: cover.data });
+
+    const startedAt = performance.now();
+    output = await converter.run({
+      inputs,
+      args: mp3Args(inputName, kbps, 'output.mp3', metadata),
+      outputName: 'output.mp3',
+      durationSeconds: info.duration ?? null,
+      onProgress: (progress) => onConversionProgress(progress, plan.conversionLabel),
+    });
+    finishConversion(`MP3 ${kbps} kbps`, startedAt);
+  }
+
+  return { data: output, embedCover };
+}
+
 async function startDownload(): Promise<void> {
-  if (busy || !currentInfo || !currentPlan) return;
+  if (busy) return;
+  if (playlist) {
+    await startPlaylistDownload();
+    return;
+  }
+  if (!currentInfo || !currentPlan) return;
   const config = currentProxy();
   if (!config) return;
 
@@ -879,6 +1310,7 @@ async function startDownload(): Promise<void> {
   clearError();
   hideCanceled();
   clearResult();
+  clearPlaylistResults();
   progressCard.hidden = false;
   resetProgress();
   setBar(downloadBar, downloadFill, null, 'running');
@@ -890,127 +1322,20 @@ async function startDownload(): Promise<void> {
   phase = 'downloading';
   setBusy(true);
 
-  let totalDownloaded = 0;
-  let conversionStarted = false;
-
   try {
     // Usually the runtime is already loaded. After a canceled download it is
     // recreated here (fast, since the assets are in the browser cache).
     const ytdlp = await runtime.get(config, cookiesText);
     if (token.canceled) throw new CancelledError();
-
-    const totalParts = plan.formatIds.length;
-    const parts: BrowserFile[] = [];
-    for (let index = 0; index < totalParts; index++) {
-      if (token.canceled) throw new CancelledError();
-      const partLabel = plan.kind === 'video' && plan.needsConversion ? (index === 0 ? 'video' : 'audio') : '';
-      if (index > 0) {
-        downloadDetail.textContent = `Part ${index + 1}/${totalParts}${partLabel ? ` (${partLabel})` : ''}…`;
-      }
-
-      const file = await downloadFormat(ytdlp, info, plan.formatIds[index]!, {
-        isCancelled: () => token.canceled,
-        onRetry: (attempt, retries) => {
-          appendLog('app', `Download refused (403/bot check); retrying with a fresh extraction (${attempt}/${retries})`);
-          downloadDetail.textContent = `Retrying with a fresh extraction (${attempt}/${retries})…`;
-          postEmbedProgress('download', null);
-        },
-        onProgress: (event) => {
-          if (token.canceled || token.phase !== 'download') return;
-          if (event.type !== 'download') return;
-          if (event.status === 'finished') {
-            totalDownloaded += event.downloadedBytes ?? 0;
-            return;
-          }
-          if (event.status === 'downloading') onDownloadProgress(event, index, totalParts, plan);
-        },
-      });
-      parts.push(file);
-    }
-    if (token.canceled) throw new CancelledError();
-
-    setBar(downloadBar, downloadFill, 1, 'done');
-    downloadPercent.textContent = '100%';
-    downloadDetail.textContent = `Downloaded${totalDownloaded > 0 ? ` · ${formatBytes(totalDownloaded)}` : ''}`;
-    progressAnnounce.textContent = 'Download finished. Starting conversion.';
-
-    token.phase = 'convert';
-    phase = 'converting';
-    refreshControls();
-    if (token.canceled) throw new CancelledError();
-
-    let output: Uint8Array;
-    let coverForResult: CoverImage | null = null;
-
-    if (plan.kind === 'video') {
-      if (plan.needsConversion) {
-        const video = parts[0]!;
-        const audio = parts[1]!;
-        const videoName = `video.${extOf(video.name, 'mp4')}`;
-        const audioName = `audio.${extOf(audio.name, 'm4a')}`;
-        conversionStarted = true;
-        beginConversion(plan.conversionLabel);
-        const startedAt = performance.now();
-        output = await converter.run({
-          inputs: [
-            { name: videoName, data: video.data },
-            { name: audioName, data: audio.data },
-          ],
-          args: muxArgs(videoName, audioName, 'output.mp4'),
-          outputName: 'output.mp4',
-          durationSeconds: info.duration ?? null,
-          onProgress: (progress) => onConversionProgress(progress, plan.conversionLabel),
-        });
-        finishConversion('Merged', startedAt);
-      } else {
-        output = parts[0]!.data;
-        setBar(convertBar, convertFill, 1, 'skipped');
-        convertPercent.textContent = '—';
-        convertDetail.textContent = 'No conversion needed: MP4 already has audio.';
-        progressAnnounce.textContent = 'No conversion needed. File ready.';
-        postEmbedProgress('convert', 1);
-      }
-    } else {
-      const audio = parts[0]!;
-      const inputName = `audio.${extOf(audio.name, 'm4a')}`;
-      const kbps = plan.mp3Bitrate ?? 192;
-      conversionStarted = true;
-      beginConversion(plan.conversionLabel);
-
-      // Optional MP3 metadata: ID3 title/artist + the video thumbnail as cover art.
-      let cover: CoverImage | null = null;
-      if (plan.embedMetadata) {
-        cover = await fetchCover(info);
-        if (token.canceled) throw new CancelledError();
-        if (!cover) appendLog('app', 'Thumbnail unavailable; writing tags without cover.');
-      }
-      // ffmpeg takes ownership of the cover buffer; keep a copy for the embed reply.
-      coverForResult = cover && embedPeer ? { name: cover.name, data: cover.data.slice() } : null;
-      const metadata = plan.embedMetadata
-        ? { title: info.title ?? '', artist: info.channel || info.uploader || '', coverName: cover?.name }
-        : undefined;
-      const inputs = [{ name: inputName, data: audio.data }];
-      if (cover) inputs.push({ name: cover.name, data: cover.data });
-
-      const startedAt = performance.now();
-      output = await converter.run({
-        inputs,
-        args: mp3Args(inputName, kbps, 'output.mp3', metadata),
-        outputName: 'output.mp3',
-        durationSeconds: info.duration ?? null,
-        onProgress: (progress) => onConversionProgress(progress, plan.conversionLabel),
-      });
-      finishConversion(`MP3 ${kbps} kbps`, startedAt);
-    }
-
+    const result = await runSingleItem(ytdlp, info, plan, token);
     if (token.canceled) throw new CancelledError();
     phase = 'ready';
-    if (embedPeer) sendEmbedResult(output, plan, info, coverForResult);
-    else presentResult(output, plan);
+    if (embedPeer) sendEmbedResult(result.data, plan, info, result.embedCover);
+    else presentResult(result.data, plan);
   } catch (error) {
     if (token.canceled || error instanceof CancelledError) return;
     phase = 'ready';
-    if (conversionStarted) {
+    if (token.phase === 'convert') {
       setBar(convertBar, convertFill, null, 'error');
       convertPercent.textContent = 'Failed';
     } else {
@@ -1020,6 +1345,186 @@ async function startDownload(): Promise<void> {
     const info = explainError(error, { proxyUrl: config.url, hasCookies: Boolean(cookiesText), cookiesRejected });
     showError(info);
     postEmbedError(info);
+  } finally {
+    if (currentRun === token) {
+      currentRun = null;
+      setBusy(false);
+    }
+  }
+}
+
+function confirmPlaylistDownload(options: {
+  count: number;
+  kind: Kind;
+  kbps: Mp3Bitrate;
+  videoLabel: string;
+  totalDuration: number;
+  allDurations: boolean;
+  estimatedBytes: number | null;
+}): Promise<boolean> {
+  return new Promise((resolve) => {
+    confirmTitle.textContent = 'Download playlist';
+    const { count, kind, kbps, videoLabel, totalDuration, allDurations, estimatedBytes } = options;
+    const items = [
+      `${count} video${count === 1 ? '' : 's'} · ${kind === 'audio' ? `MP3 ${kbps} kbps` : `MP4 · ${videoLabel}`}`,
+    ];
+    if (allDurations && totalDuration > 0) items.push(`Total duration: ${formatDuration(totalDuration)}`);
+    if (estimatedBytes !== null) items.push(`Estimated output: ~${formatBytes(estimatedBytes)}`);
+    items.push('Files are processed one at a time in this tab; keep it open and allow multiple downloads in the browser.');
+    confirmDetail.textContent =
+      'Each video is downloaded and converted separately. Large playlists can run out of memory; failed items are listed at the end.';
+    confirmList.replaceChildren(
+      ...items.map((text) => {
+        const li = document.createElement('li');
+        li.textContent = text;
+        return li;
+      }),
+    );
+    confirmDialog.returnValue = 'cancel';
+    const onClose = () => {
+      confirmDialog.removeEventListener('close', onClose);
+      resolve(confirmDialog.returnValue === 'confirm');
+    };
+    confirmDialog.addEventListener('close', onClose);
+    confirmDialog.showModal();
+    confirmOk.focus();
+  });
+}
+
+async function startPlaylistDownload(): Promise<void> {
+  if (busy || !playlist) return;
+  const config = currentProxy();
+  if (!config) return;
+  const selected = selectedPlaylistItems();
+  if (selected.length === 0) return;
+
+  const kind = activeKind;
+  const kbps = selectedBitrate();
+  const videoTarget = qualitySelect.value || null;
+  const videoLabel =
+    PLAYLIST_MP4_TARGETS.find(([value]) => value === qualitySelect.value)?.[1] ?? PLAYLIST_MP4_TARGETS[0]![1];
+  const allDurations = selected.every((item) => item.duration !== null);
+  const totalDuration = selected.reduce((sum, item) => sum + (item.duration ?? 0), 0);
+  const estimatedBytes =
+    kind === 'audio' && allDurations && totalDuration > 0 ? Math.round((kbps * 1000 * totalDuration) / 8) : null;
+
+  const confirmed = await confirmPlaylistDownload({
+    count: selected.length,
+    kind,
+    kbps,
+    videoLabel,
+    totalDuration,
+    allDurations,
+    estimatedBytes,
+  });
+  if (!confirmed || busy) return;
+
+  clearError();
+  hideCanceled();
+  clearResult();
+  clearPlaylistResults();
+  progressCard.hidden = false;
+  resetProgress();
+  playlistStep.hidden = false;
+  setBar(playlistBar, playlistFill, 0, 'running');
+  playlistPercent.textContent = '0%';
+  playlistDetail.textContent = `0 of ${selected.length}`;
+  progressCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+  const token: RunToken = { canceled: false, phase: 'download' };
+  currentRun = token;
+  phase = 'downloading';
+  setBusy(true);
+
+  const done: Array<{ name: string; url: string }> = [];
+  const failed: Array<{ title: string; error: string }> = [];
+
+  const updatePlaylistBar = (ratio: number, title: string, suffix = '') => {
+    const itemNumber = Math.min(selected.length, Math.round(ratio * selected.length));
+    setBar(playlistBar, playlistFill, ratio, 'running');
+    playlistPercent.textContent = formatPercent(ratio);
+    playlistDetail.textContent = `Item ${Math.max(1, itemNumber)} of ${selected.length}${suffix ? ` · ${suffix}` : ''} · ${title}`;
+  };
+
+  try {
+    const ytdlp = await runtime.get(config, cookiesText);
+    if (token.canceled) throw new CancelledError();
+
+    for (let index = 0; index < selected.length; index++) {
+      if (token.canceled) throw new CancelledError();
+      const item = selected[index]!;
+      token.phase = 'download';
+      phase = 'downloading';
+      refreshControls();
+      updatePlaylistBar(index / selected.length, item.title);
+      resetItemProgress();
+      setBar(downloadBar, downloadFill, null, 'running');
+      downloadDetail.textContent = 'Loading video info…';
+
+      let info: YtInfo;
+      try {
+        info = await extractInfoWithRetry(ytdlp, item.url, {
+          isCancelled: () => token.canceled,
+          useClientFallback: !cookiesText,
+          onRetry: (attempt, retries) => {
+            downloadDetail.textContent = `Bot check. Retrying (${attempt} of ${retries})…`;
+            appendLog('app', `YouTube bot check (playlist item ${index + 1}); retry ${attempt}/${retries}`);
+          },
+        });
+      } catch (error) {
+        if (token.canceled) throw new CancelledError();
+        // A bot check / 429 is an IP or cookies problem: stop the whole playlist.
+        if (isTransientBotCheck(error)) throw error;
+        failed.push({ title: item.title, error: explainError(error, { proxyUrl: config.url }).title });
+        updatePlaylistBar((index + 1) / selected.length, item.title, 'failed');
+        continue;
+      }
+      if (token.canceled) throw new CancelledError();
+
+      let plan: DownloadPlan | null = null;
+      if (kind === 'video') {
+        const options = pickMp4Options(info);
+        const option = options[mp4IndexFor(options, videoTarget)];
+        if (option) plan = buildMp4Plan(info, option);
+      } else {
+        const source = pickMp3Source(info);
+        if (source) plan = buildMp3Plan(info, source, kbps, metadataCheck.checked);
+      }
+      if (!plan) {
+        failed.push({ title: item.title, error: 'Format unavailable' });
+        updatePlaylistBar((index + 1) / selected.length, item.title, 'failed');
+        continue;
+      }
+
+      try {
+        const result = await runSingleItem(ytdlp, info, plan, token);
+        if (token.canceled) throw new CancelledError();
+        const url = URL.createObjectURL(new Blob([result.data as BlobPart], { type: plan.mimeType }));
+        const entry = { name: plan.fileName, url };
+        playlistResultUrls.push(entry);
+        done.push(entry);
+        addPlaylistResultRow(entry);
+        appendLog('app', `Playlist item ${index + 1} done: ${plan.fileName}`);
+      } catch (error) {
+        if (token.canceled) throw new CancelledError();
+        if (error instanceof CancelledError) throw error;
+        const errorInfo = explainError(error, { proxyUrl: config.url });
+        failed.push({ title: item.title, error: errorInfo.title });
+        appendLog('app', `Playlist item ${index + 1} failed: ${errorInfo.title}`);
+      }
+      updatePlaylistBar((index + 1) / selected.length, item.title);
+    }
+    if (token.canceled) throw new CancelledError();
+    setBar(playlistBar, playlistFill, 1, 'done');
+    playlistPercent.textContent = '100%';
+    playlistDetail.textContent = `Done · ${done.length} file${done.length === 1 ? '' : 's'}${failed.length ? ` · ${failed.length} failed` : ''}`;
+    renderPlaylistOutcome(done.length, failed);
+    phase = 'ready';
+  } catch (error) {
+    if (token.canceled || error instanceof CancelledError) return;
+    phase = 'ready';
+    renderPlaylistOutcome(done.length, failed);
+    showError(explainError(error, { proxyUrl: config.url, hasCookies: Boolean(cookiesText), cookiesRejected }));
   } finally {
     if (currentRun === token) {
       currentRun = null;
@@ -1045,7 +1550,7 @@ function cancelRun(): void {
   engineStatus.hidden = true;
   progressCard.hidden = true;
   canceledBox.hidden = false;
-  phase = currentInfo ? 'ready' : 'idle';
+  phase = currentInfo || playlist ? 'ready' : 'idle';
   setBusy(false);
   appendLog('app', 'Canceled by user.');
 }
@@ -1233,6 +1738,27 @@ for (const tab of [tabVideo, tabAudio]) {
     target.focus();
   });
 }
+
+playlistList.addEventListener('change', (event) => {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || input.type !== 'checkbox') return;
+  const index = Number(input.dataset.index);
+  if (Number.isInteger(index)) updatePlaylistSelection(index, input.checked);
+});
+playlistAllBtn.addEventListener('click', () => setAllPlaylistItems(true));
+playlistNoneBtn.addEventListener('click', () => setAllPlaylistItems(false));
+playlistSaveAllBtn.addEventListener('click', () => {
+  const links = [...playlistResultList.querySelectorAll<HTMLAnchorElement>('a')];
+  links.forEach((link, index) => {
+    window.setTimeout(() => {
+      try {
+        link.click();
+      } catch {
+        /* ignore */
+      }
+    }, index * 400);
+  });
+});
 
 qualitySelect.addEventListener('change', updatePlanView);
 bitrateSelect.addEventListener('change', updatePlanView);

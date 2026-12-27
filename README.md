@@ -51,7 +51,7 @@ src/
   errors.ts      error messages
   util.ts        formatting
   types.ts
-tests/           65 unit tests + real YouTube format fixture
+tests/           68 unit tests + real YouTube format fixture
 scripts/
   copy-assets.mjs
   smoke-node.mjs
@@ -97,7 +97,7 @@ cached by the browser.
 ## Tests
 
 ```bash
-npm test                           # 65 unit tests
+npm test                           # 68 unit tests
 npm run typecheck
 (cd proxy && npm test)             # 12 proxy tests
 npm run smoke:node                 # yt-dlp in Node: list formats
@@ -239,6 +239,25 @@ art; buffers are transferred) or `ytdlp:error`. `{type:'ytdlp:cancel', requestId
 nothing is auto-saved and no download link is clicked: the embedding page receives the file directly and removes the
 iframe when done.
 
+## Playlists
+
+Paste a playlist link (`youtube.com/playlist?list=…`, or `/watch?list=…` without a `v` parameter). A watch link that
+has both `v` and `list` stays a single video; use the `/playlist?list=` link to get the whole list.
+
+- The playlist is listed flat (id, title, duration) — each video's formats are extracted only when its download
+  starts. Entries are listed with checkboxes (all selected by default; **All** / **None** buttons). The first 500
+  entries are listed.
+- Pick **MP3** (128/192/320 kbps, applied to every selected video; 192 default) or **MP4** with a per-video target:
+  *Best H.264* (default), *Highest available (may be AV1)*, or a height such as 1080p / 720p / 360p — each video gets
+  the exact height when it exists, otherwise the closest one below.
+- Before starting, a dialog shows the number of videos, total duration and (for MP3) the estimated output size.
+  Videos are processed one at a time in the tab: the **Playlist** bar shows the current item, while the Download and
+  Convert bars belong to that item.
+- Each finished file is saved immediately (browsers may ask to allow multiple downloads). The **Files ready** list
+  keeps a Save link per file plus **Save all**; failed items are listed there and the loop continues with the next
+  video. A bot check or 429 stops the whole playlist with the usual message (load cookies or use a residential proxy).
+- Auto-start links work with playlists too, e.g. `?q=<playlist url> !mp3` or `?url=<playlist url>&type=mp3&quality=max`.
+
 ## Bot check
 
 YouTube sometimes answers requests from Cloudflare Workers with "Sign in to confirm you're not a bot", because
@@ -282,7 +301,8 @@ formats are available whenever the Worker's IP is not flagged.
 
 - Without cookies: private, age-restricted, members-only or purchased videos are not supported. A manually loaded
   `cookies.txt` can help with the bot check and with content your account can access.
-- One video per link; playlists, channels and search are not supported.
+- Playlists are supported (first 500 entries per run, processed sequentially). Channels, search results and
+  mixes larger than what YouTube returns for a playlist link are not.
 - Above 1080p YouTube usually offers only AV1 in MP4; VP9/WebM is not converted for MP4 (that would mean re-encoding).
 - Memory: download, temporary files and output live in the tab. A 300 MB MP4 can peak around 1 GB during the merge.
 - First load is slow; ffmpeg is single-threaded.

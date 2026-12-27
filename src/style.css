@@ -483,6 +483,134 @@ select {
   font-size: 11px;
 }
 
+/* Playlist */
+
+#playlist-card {
+  margin-top: 24px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.playlist-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.playlist-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.playlist-head .detail {
+  min-height: 0;
+  margin-top: 4px;
+}
+
+#playlist-result-card {
+  margin-top: 24px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.playlist-tools {
+  display: flex;
+  flex: none;
+  gap: 12px;
+  font-size: 11px;
+}
+
+.playlist-list {
+  max-height: 260px;
+  margin: 12px 0 0;
+  padding: 0;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  list-style: none;
+}
+
+.playlist-list li {
+  border-bottom: 1px solid var(--line);
+}
+
+.playlist-item {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  padding: 7px 0;
+  color: var(--fg);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.playlist-item input {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--fg);
+  cursor: pointer;
+}
+
+.playlist-item .pl-index {
+  flex: none;
+  min-width: 2.4em;
+  color: var(--dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.playlist-item .pl-title {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.playlist-item .pl-dur {
+  flex: none;
+  color: var(--dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.playlist-results {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.playlist-results li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.playlist-results .pl-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.playlist-results .link {
+  flex: none;
+  color: var(--fg);
+}
+
+.playlist-failed {
+  margin: 10px 0 0;
+  padding-left: 16px;
+  color: #ff9d9d;
+  font-size: 11px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
 /* Result */
 
 .result {

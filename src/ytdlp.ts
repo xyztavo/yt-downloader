@@ -165,6 +165,72 @@ export async function extractInfoWithRetry(ytdlp: YtDlp, url: string, options: E
   }
 }
 
+export interface PlaylistEntryInfo {
+  videoId: string;
+  url: string;
+  title: string;
+  duration: number | null;
+}
+
+export interface PlaylistInfo {
+  title: string;
+  channel: string;
+  entries: PlaylistEntryInfo[];
+}
+
+/**
+ * Lists a playlist's videos quickly (flat extraction: no per-video formats
+ * yet). Each selected entry is fully extracted later, one at a time, when its
+ * download starts. Bot checks / 429 are retried like for single videos.
+ */
+export async function extractPlaylistWithRetry(
+  ytdlp: YtDlp,
+  url: string,
+  options: ExtractOptions,
+): Promise<PlaylistInfo> {
+  const retries = options.retries ?? 3;
+  for (let attempt = 1; ; attempt++) {
+    if (options.isCancelled()) throw new CancelledError();
+    try {
+      const raw = (await ytdlp.extractInfo(url, { noplaylist: false, extract_flat: true })) as {
+        _type?: string;
+        title?: string;
+        channel?: string;
+        uploader?: string;
+        entries?: Array<{ id?: string; url?: string; title?: string; duration?: number | null } | null> | null;
+      };
+      if (options.isCancelled()) throw new CancelledError();
+      if (!Array.isArray(raw.entries)) {
+        throw new UserError('Not a playlist', 'This link did not load as a playlist. Paste a youtube.com/playlist?list=… link.');
+      }
+      const entries: PlaylistEntryInfo[] = [];
+      for (const entry of raw.entries) {
+        if (!entry) continue;
+        const id = typeof entry.id === 'string' ? entry.id : '';
+        const entryUrl =
+          typeof entry.url === 'string' && /^https?:\/\//.test(entry.url)
+            ? entry.url
+            : id
+              ? `https://www.youtube.com/watch?v=${id}`
+              : '';
+        if (!entryUrl) continue;
+        entries.push({
+          videoId: id || entryUrl,
+          url: entryUrl,
+          title: (entry.title ?? '').trim() || id || 'Video',
+          duration: typeof entry.duration === 'number' && entry.duration > 0 ? entry.duration : null,
+        });
+      }
+      return { title: (raw.title ?? '').trim() || 'Playlist', channel: (raw.channel || raw.uploader || '').trim(), entries };
+    } catch (error) {
+      if (options.isCancelled()) throw new CancelledError();
+      if (attempt > retries || !isTransientBotCheck(error)) throw error;
+      options.onRetry?.(attempt, retries);
+      await sleep(1500 * attempt, options.isCancelled);
+    }
+  }
+}
+
 export interface DownloadOptions {
   isCancelled: () => boolean;
   onProgress?: (event: YtDlpProgress) => void;
