@@ -12,7 +12,13 @@ const local =
   host === '::1' ||
   Boolean((window as Window & { __YTDLP_LOCAL__?: unknown }).__YTDLP_LOCAL__);
 
-if (local) {
+// A hosted build can also point at a public HTTPS backend: when VITE_PROXY_URL
+// is a remote https:// endpoint (or non-loopback http in dev), load the full app.
+const configured = (import.meta.env.VITE_PROXY_URL ?? '').trim();
+const loopback = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(configured);
+const remoteConfigured = configured !== '' && /^https?:\/\//i.test(configured) && !loopback;
+
+if (local || remoteConfigured) {
   void import('./main');
 } else {
   document.title = 'yt — local app';

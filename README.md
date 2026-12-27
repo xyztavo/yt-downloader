@@ -112,6 +112,37 @@ systemctl --user restart yt-downloader-proxy
 journalctl --user -u yt-downloader-proxy -f
 ```
 
+## Hospedar o backend para todo mundo usar
+
+O backend é um servidor HTTP comum (Go + yt-dlp + ffmpeg) e já tem CORS + chave de API. Para a página pública
+(`https://xyztavo.github.io/yt-downloader/`) usar um backend remoto em vez do loopback:
+
+1. **Suba o backend** num VPS/máquina com Docker:
+   ```bash
+   docker build -t yt-downloader .
+   docker run -d --name yt-downloader -p 127.0.0.1:8080:8080 --restart unless-stopped \
+     -e ACCESS_KEY=uma-chave-forte \
+     -e ALLOWED_ORIGINS=https://xyztavo.github.io \
+     -e MAX_WORKERS=8 \
+     yt-downloader
+   ```
+   (ou os comandos manuais: baixe `yt-dlp`, tenha `ffmpeg` e `node` no PATH, rode `npm run app && ./server/ytd-server`
+   com `HOST=0.0.0.0 PORT=8080`). Coloque HTTPS na frente com Caddy/Nginx ou o proxy da plataforma
+   (Fly.io, Railway, Render, Hetzner etc. — a imagem do `Dockerfile` funciona em qualquer uma).
+2. **Configure o frontend hospedado** para falar com esse backend:
+   - GitHub → Settings → Variables: `VITE_PROXY_URL=https://api.seudominio.com/`
+   - GitHub → Settings → Secrets: `VITE_PROXY_KEY=<mesmo valor de ACCESS_KEY>`
+   - Faça um push em `main` (o workflow rebuilda e publica). Com uma URL `https://` remota o `boot.ts` carrega o app
+     completo na página pública; com a URL loopback atual ele mostra a landing local.
+3. **Atenção ao IP e ao abuso:**
+   - IPs de datacenter (VPS/Fly/Render) levam bot check com mais frequência; o backend já cai para
+     `web_embedded`/HLS e aceita `cookies.txt`. Se puder, prefira hospedar em conexão residencial com HTTPS
+     (porta 80/443 + Caddy + DNS), que é o que dá mais velocidade.
+   - A `ACCESS_KEY` vai no bundle público (não é segredo contra quem quiser abusar). Coloque Cloudflare na frente
+     (rate limit/WAF), limite `MAX_WORKERS` e monitore disco/CPU; `TMPDIR` é usado para os arquivos temporários.
+   - O app não faz login nem conta; cada visitante baixa pelo seu servidor. Respeite os ToS do YouTube e limites do
+     seu provedor.
+
 ## Segurança / notas
 
 - O backend escuta só em `127.0.0.1`; a API exige `ACCESS_KEY` (injetada na página local). Origens diferentes só

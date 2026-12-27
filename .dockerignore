@@ -1,0 +1,11 @@
+.git
+.github
+node_modules
+dist
+cli
+server/ytd-server
+server/ui/*
+!server/ui/.gitkeep
+.env*
+!.env.example
+*.log
