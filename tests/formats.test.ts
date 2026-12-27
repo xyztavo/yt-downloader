@@ -2,11 +2,13 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
+  buildCopyAudioPlan,
   buildMp3Plan,
   buildMp4Plan,
   estimateFormatBytes,
   estimateMp3Bytes,
   isAudioOnly,
+  pickAudioCopySource,
   pickMp3Source,
   pickMp4Options,
   safeTitle,
@@ -184,6 +186,63 @@ describe('pickMp3Source', () => {
     expect(plan.needsConversion).toBe(true);
     expect(plan.estimatedBytes).toBe(estimateMp3Bytes(fixture.duration, 192));
     expect(plan.estimatedBytes).toBe(635 * 192_000 / 8);
+  });
+});
+
+describe('original audio (copy, no conversion)', () => {
+  it('prefers the best AAC m4a and builds a copy-only plan', () => {
+    const source = pickAudioCopySource(fixture);
+    expect(source?.format.format_id).toBe('258');
+    expect(source?.ext).toBe('m4a');
+    expect(source?.rateKbps).toBeCloseTo(387.853, 2);
+    const plan = buildCopyAudioPlan(fixture, source!);
+    expect(plan).toMatchObject({
+      kind: 'audio',
+      formatIds: ['258'],
+      mimeType: 'audio/mp4',
+      needsConversion: false,
+      copyOnly: true,
+    });
+    expect(plan.fileName).toBe(
+      'Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film 388kbps.m4a',
+    );
+    expect(plan.estimatedBytes).toBe(30_767_611);
+  });
+
+  it('prefers AAC m4a over a higher-bitrate Opus track', () => {
+    const source = pickAudioCopySource(infoWith([OPUS_160, AAC_128]));
+    expect(source?.format.format_id).toBe('aac-128');
+    expect(source?.ext).toBe('m4a');
+  });
+
+  it('falls back to webm/opus when there is no m4a audio-only stream', () => {
+    const source = pickAudioCopySource(infoWith([OPUS_160, H264_1080]));
+    expect(source?.format.format_id).toBe('opus-160');
+    expect(source?.ext).toBe('webm');
+    expect(source?.fromVideo).toBe(false);
+    const plan = buildCopyAudioPlan(infoWith([OPUS_160]), source!);
+    expect(plan.mimeType).toBe('audio/webm');
+    expect(plan.fileName).toBe('Vídeo de teste 160kbps.webm');
+    expect(plan.copyOnly).toBe(true);
+    expect(plan.extractAudio).toBe(false);
+  });
+
+  it('falls back to extracting AAC from a progressive MP4 when no audio-only stream exists', () => {
+    const info = infoWith([PROGRESSIVE_360, H264_720]);
+    const source = pickAudioCopySource(info);
+    expect(source).toMatchObject({ format: { format_id: '18' }, ext: 'm4a', fromVideo: true });
+    const plan = buildCopyAudioPlan(info, source!);
+    expect(plan).toMatchObject({
+      kind: 'audio',
+      formatIds: ['18'],
+      mimeType: 'audio/mp4',
+      copyOnly: true,
+      extractAudio: true,
+      needsConversion: true,
+    });
+    expect(plan.fileName).toBe('Vídeo de teste audio.m4a');
+    expect(pickAudioCopySource(infoWith([]))).toBeNull();
+    expect(pickAudioCopySource(infoWith([H264_720]))).toBeNull();
   });
 });
 

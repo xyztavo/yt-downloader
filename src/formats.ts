@@ -289,6 +289,10 @@ export interface DownloadPlan {
   conversionLabel: string;
   /** MP3 only: embed ID3 tags and cover art. */
   embedMetadata?: boolean;
+  /** true when the audio is copied as-is (no MP3 re-encode). */
+  copyOnly?: boolean;
+  /** Audio-copy fallback: the AAC track must be extracted from a progressive MP4 (-c:a copy). */
+  extractAudio?: boolean;
   videoFormatId?: string;
   audioFormatId?: string;
   mp3Bitrate?: number;
@@ -329,6 +333,74 @@ export function buildMp3Plan(info: YtInfo, source: Mp3Source, kbps: Mp3Bitrate, 
     embedMetadata,
     audioFormatId: source.format.format_id,
     mp3Bitrate: kbps,
+  };
+}
+
+export interface AudioCopySource {
+  format: YtFormat;
+  /** Container/extension written to disk: "m4a" (AAC) or "webm" (Opus…). */
+  ext: 'm4a' | 'webm';
+  rateKbps: number | null;
+  /** true when the audio has to be extracted from a progressive MP4 (-c:a copy). */
+  fromVideo: boolean;
+}
+
+/**
+ * Picks an audio-only stream for the "original audio" mode, which is copied
+ * without any conversion (fastest). AAC in m4a is preferred for compatibility;
+ * otherwise the highest-bitrate webm/ogg stream is used.
+ */
+export function pickAudioCopySource(info: Pick<YtInfo, 'formats' | 'duration'>): AudioCopySource | null {
+  const formats = (info.formats ?? []).filter(isAudioOnly);
+  const byRate = (a: YtFormat, b: YtFormat) =>
+    (formatBitrateKbps(b) ?? 0) - (formatBitrateKbps(a) ?? 0) || a.format_id.localeCompare(b.format_id);
+
+  const m4a = formats
+    .filter((format) => (format.ext ?? '').toLowerCase() === 'm4a' && (!hasCodec(format.acodec) || /^mp4a/i.test(format.acodec)))
+    .sort(byRate);
+  if (m4a[0]) return { format: m4a[0], ext: 'm4a', rateKbps: formatBitrateKbps(m4a[0]), fromVideo: false };
+
+  const webm = formats
+    .filter((format) => ['webm', 'ogg', 'opus'].includes((format.ext ?? '').toLowerCase()))
+    .sort(byRate);
+  if (webm[0]) return { format: webm[0], ext: 'webm', rateKbps: formatBitrateKbps(webm[0]), fromVideo: false };
+
+  // Fallback: take the AAC track out of a progressive MP4 (copied, not re-encoded).
+  const progressive = (info.formats ?? [])
+    .filter(
+      (format) =>
+        isProgressive(format) &&
+        (format.ext ?? '').toLowerCase() === 'mp4' &&
+        /^mp4a/i.test(format.acodec ?? ''),
+    )
+    .sort((a, b) => (positive(b.tbr) ?? 0) - (positive(a.tbr) ?? 0) || a.format_id.localeCompare(b.format_id));
+  if (progressive[0]) {
+    return { format: progressive[0], ext: 'm4a', rateKbps: null, fromVideo: true };
+  }
+  return null;
+}
+
+/** Copies the original audio stream as-is: no ffmpeg, no tags, no cover. */
+export function buildCopyAudioPlan(info: YtInfo, source: AudioCopySource): DownloadPlan {
+  const bytes = estimateFormatBytes(source.format, info.duration ?? null);
+  const rate = source.rateKbps ? `${Math.round(source.rateKbps)}kbps` : '';
+  const fileName = source.fromVideo
+    ? `${safeTitle(info.title, info.id)} audio.m4a`
+    : `${safeTitle(info.title, info.id)} ${rate || 'audio'}.${source.ext}`;
+  return {
+    kind: 'audio',
+    formatIds: [source.format.format_id],
+    fileName,
+    mimeType: source.ext === 'm4a' ? 'audio/mp4' : 'audio/webm',
+    estimatedBytes: bytes,
+    downloadBytes: bytes,
+    needsConversion: source.fromVideo,
+    conversionLabel: source.fromVideo
+      ? 'Extracting the original audio without re-encoding'
+      : 'Original audio copied without conversion',
+    copyOnly: true,
+    extractAudio: source.fromVideo,
+    audioFormatId: source.format.format_id,
   };
 }
 

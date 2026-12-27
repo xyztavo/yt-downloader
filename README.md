@@ -31,6 +31,10 @@ Browser (static Vite + TypeScript)
   AV1 only appears where H.264 does not exist (usually 1440p and 2160p) and is labelled as such.
 - MP3 uses the highest-bitrate audio-only stream as source (falls back to the best progressive MP4). The
   "Metadata + thumbnail" checkbox (on by default) embeds ID3 title/artist tags and the video thumbnail as cover art.
+- **M4A (original audio, no MP3 encoding):** copies the audio stream as-is — AAC in `.m4a` (preferred for
+  compatibility) or Opus/WebM when no m4a exists. If a video only offers a progressive MP4, its AAC track is
+  extracted with `-c:a copy` (no re-encode, under a second). No tags or cover are written. This is the fastest
+  audio mode because libmp3lame never runs.
 - Output names are the video title plus quality or bitrate (`Title 1080p60.mp4`, `Title 192kbps.mp3`); no video id.
 - Files ≥ 150 MB (`VITE_LARGE_FILE_MB`) show a warning and require confirmation. Everything stays in the tab's memory.
 - Assets (yt-dlp snapshot, Pyodide, ffmpeg core) are copied from the pinned npm packages into `public/` at build time;
@@ -51,7 +55,7 @@ src/
   errors.ts      error messages
   util.ts        formatting
   types.ts
-tests/           69 unit tests + real YouTube format fixture
+tests/           73 unit tests + real YouTube format fixture
 scripts/
   copy-assets.mjs
   smoke-node.mjs
@@ -97,7 +101,7 @@ cached by the browser.
 ## Tests
 
 ```bash
-npm test                           # 69 unit tests
+npm test                           # 73 unit tests
 npm run typecheck
 (cd proxy && npm test)             # 12 proxy tests
 npm run smoke:node                 # yt-dlp in Node: list formats
@@ -247,12 +251,14 @@ has both `v` and `list` stays a single video; use the `/playlist?list=` link to 
 - The playlist is listed flat (id, title, duration) — each video's formats are extracted only when its download
   starts. Entries are listed with checkboxes (all selected by default; **All** / **None** buttons). The first 500
   entries are listed.
-- Pick **MP3** (128/192/320 kbps, applied to every selected video; 192 default) or **MP4** with a per-video target:
-  *Best H.264* (default), *Highest available (may be AV1)*, or a height such as 1080p / 720p / 360p — each video gets
-  the exact height when it exists, otherwise the closest one below.
+- Pick **MP3** (128/192/320 kbps, applied to every selected video; 192 default), **MP4** with a per-video target
+  (*Best H.264* default, *Highest available (may be AV1)*, or a height such as 1080p / 720p / 360p — each video gets
+  the exact height when it exists, otherwise the closest one below), or **M4A** (original audio copied without MP3
+  encoding: best AAC/Opus per video, or the AAC track extracted from a progressive MP4; fastest, no tags/cover).
 - Before starting, a dialog shows the number of videos, total duration and (for MP3) the estimated output size.
-  Videos are processed one at a time in the tab: the **Playlist** bar shows the current item, while the Download and
-  Convert bars belong to that item.
+  The **Playlist** bar shows the current item; the Download and Convert bars show each item's download and
+  conversion. Downloading/decoding of item *i+1* starts as soon as item *i* begins converting (yt-dlp and ffmpeg
+  run in separate Web Workers), so the next download overlaps the current MP3 encode. Cancel stops both workers.
 - When the playlist finishes, its files are packed into one **`.zip`** (`Playlist title.zip`, stored without extra
   compression by `client-zip` 2.6.0, ZIP64 when needed) and saved once (the browser may ask to allow the download).
   The **Files ready** list shows the zip first (plus **Save .zip**) and every file with its own Save link; failed

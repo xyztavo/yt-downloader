@@ -51,6 +51,11 @@ export interface Mp3Metadata {
   coverName?: string;
 }
 
+/** Extracts the audio track of a video into an .m4a without re-encoding it. */
+export function extractAudioArgs(inputName: string, outputName: string): string[] {
+  return ['-i', inputName, '-vn', '-map', '0:a:0', '-c:a', 'copy', '-movflags', '+faststart', '-y', outputName];
+}
+
 /** Converts the audio track to stereo MP3, optionally with ID3 tags and cover art. */
 export function mp3Args(inputName: string, kbps: number, outputName: string, metadata?: Mp3Metadata): string[] {
   const args = ['-i', inputName];

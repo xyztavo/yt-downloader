@@ -89,6 +89,18 @@
           >
             MP3
           </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-copy"
+            class="tab"
+            data-kind="copy"
+            aria-controls="panel-copy"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            M4A
+          </button>
         </div>
 
         <div id="panel-video" role="tabpanel" aria-labelledby="tab-video" class="panel">
@@ -111,6 +123,11 @@
           </label>
           <p id="audio-detail" class="detail"></p>
           <p id="audio-warning" class="warn" hidden></p>
+        </div>
+
+        <div id="panel-copy" role="tabpanel" aria-labelledby="tab-copy" class="panel" hidden>
+          <p id="copy-detail" class="detail"></p>
+          <p id="copy-warning" class="warn" hidden></p>
         </div>
 
         <div class="actions">

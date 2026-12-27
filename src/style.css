@@ -339,6 +339,7 @@ select {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 22px;
   margin-bottom: 18px;
 }
