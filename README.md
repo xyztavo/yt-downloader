@@ -259,6 +259,13 @@ has both `v` and `list` stays a single video; use the `/playlist?list=` link to 
   The **Playlist** bar shows the current item; the Download and Convert bars show each item's download and
   conversion. Downloading/decoding of item *i+1* starts as soon as item *i* begins converting (yt-dlp and ffmpeg
   run in separate Web Workers), so the next download overlaps the current MP3 encode. Cancel stops both workers.
+- **Parallel M4A (4+ selected videos):** the M4A mode adds a pool of 2–4 independent yt-dlp runtimes (each its own
+  Web Worker / Pyodide instance; worker 1 reuses the shared runtime, extra runtimes are capped by CPU cores and
+  estimated RAM: 4 at 16 GB, 3 at 8 GB, 2 at 4 GB). Workers take the next item from a shared queue as soon as they
+  finish, and the Download/Convert bars are replaced by one progress row per worker. A progressive-MP4 audio
+  extraction (`-c:a copy`, no re-encode) still shares the single ffmpeg worker, serialized. Cancel terminates
+  every runtime; a bot check/429 or 403 stops the other workers immediately and shows the usual error, keeping any
+  files already finished. Fewer than 4 videos (or cores/RAM too low for a pool) uses the sequential pipeline.
 - When the playlist finishes, its files are packed into one **`.zip`** (`Playlist title.zip`, stored without extra
   compression by `client-zip` 2.6.0, ZIP64 when needed) and saved once (the browser may ask to allow the download).
   The **Files ready** list shows the zip first (plus **Save .zip**) and every file with its own Save link; failed

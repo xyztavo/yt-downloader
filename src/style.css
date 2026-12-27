@@ -484,6 +484,49 @@ select {
   font-size: 11px;
 }
 
+/* Parallel workers (playlist M4A) */
+
+.worker-list {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.worker-list li {
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.worker-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 5px;
+  font-size: 12px;
+}
+
+.worker-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.worker-pct {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.worker-list .bar {
+  height: 2px;
+}
+
+.worker-list .detail {
+  min-height: 0;
+  margin-top: 5px;
+  color: var(--dim);
+  font-size: 11px;
+}
+
 /* Playlist */
 
 #playlist-card {

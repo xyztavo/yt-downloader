@@ -156,7 +156,8 @@
           </div>
           <p id="playlist-detail" class="detail"></p>
         </div>
-        <div class="step">
+        <ul id="worker-list" class="worker-list" aria-label="Parallel workers" hidden></ul>
+        <div class="step" id="download-step">
           <div class="step-head"><span>Download</span><span id="download-percent" class="muted"></span></div>
           <div
             class="bar"
@@ -170,7 +171,7 @@
           </div>
           <p id="download-detail" class="detail"></p>
         </div>
-        <div class="step">
+        <div class="step" id="convert-step">
           <div class="step-head"><span>Convert</span><span id="convert-percent" class="muted"></span></div>
           <div
             class="bar"

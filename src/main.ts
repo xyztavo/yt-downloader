@@ -92,6 +92,9 @@ const cancelBtn = $<HTMLButtonElement>('cancel');
 const progressCard = $('progress-card');
 const cancelProgressBtn = $<HTMLButtonElement>('cancel-progress');
 const playlistStep = $('playlist-step');
+const workerList = $<HTMLUListElement>('worker-list');
+const downloadStep = $('download-step');
+const convertStep = $('convert-step');
 const playlistBar = $('playlist-bar');
 const playlistFill = $('playlist-fill');
 const playlistPercent = $('playlist-percent');
@@ -194,6 +197,10 @@ let playlistResultUrls: Array<{ name: string; url: string }> = [];
 let playlistZipUrl: string | null = null;
 let playlistZipName = '';
 const MAX_PLAYLIST_ITEMS = 500;
+/** Extra yt-dlp runtimes of a running parallel M4A playlist (terminated on cancel/end). */
+let activePoolExtras: YtDlpRuntime[] = [];
+/** Serializes work on the single ffmpeg worker (used by the parallel M4A pool). */
+let converterChain: Promise<unknown> = Promise.resolve();
 
 // MP4 target for playlists (per video, since formats differ from video to video).
 const PLAYLIST_MP4_TARGETS: Array<[string, string]> = [
@@ -891,10 +898,31 @@ function resetItemProgress(): void {
 
 function resetProgress(): void {
   playlistStep.hidden = true;
+  workerList.hidden = true;
+  workerList.replaceChildren();
+  downloadStep.hidden = false;
+  convertStep.hidden = false;
   setBar(playlistBar, playlistFill, null, 'pending');
   playlistPercent.textContent = '';
   playlistDetail.textContent = '';
   resetItemProgress();
+}
+
+/** Two to four extra yt-dlp runtimes for M4A playlists, capped by cores and RAM. */
+function computeM4aPoolSize(itemCount: number): number {
+  const cores = navigator.hardwareConcurrency || 4;
+  const memoryGb = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  let size = Math.min(4, Math.max(1, cores - 1));
+  if (typeof memoryGb === 'number') {
+    size = Math.min(size, memoryGb >= 16 ? 4 : memoryGb >= 8 ? 3 : memoryGb >= 4 ? 2 : 1);
+  }
+  return Math.max(1, Math.min(size, itemCount));
+}
+
+function runConverterExclusive<T>(task: () => Promise<T>): Promise<T> {
+  const run = converterChain.then(task, task);
+  converterChain = run.catch(() => undefined);
+  return run;
 }
 
 function onDownloadProgress(
@@ -1516,6 +1544,7 @@ function confirmPlaylistDownload(options: {
   totalDuration: number;
   allDurations: boolean;
   estimatedBytes: number | null;
+  parallelWorkers?: number;
 }): Promise<boolean> {
   return new Promise((resolve) => {
     confirmTitle.textContent = 'Download playlist';
@@ -1525,10 +1554,19 @@ function confirmPlaylistDownload(options: {
     const items = [`${count} video${count === 1 ? '' : 's'} · ${formatLabel}`];
     if (allDurations && totalDuration > 0) items.push(`Total duration: ${formatDuration(totalDuration)}`);
     if (estimatedBytes !== null) items.push(`Estimated output: ~${formatBytes(estimatedBytes)}`);
+    if (options.parallelWorkers && options.parallelWorkers > 1) {
+      items.push(
+        `Parallel mode: ${options.parallelWorkers} browser Workers fetch different videos at once (uses more memory and CPU).`,
+      );
+      confirmDetail.textContent =
+        'Each video is downloaded and converted separately with its own yt-dlp Worker; the files are bundled into a single .zip at the end. ' +
+        'Parallel Workers use more memory than the normal flow.';
+    } else {
+      confirmDetail.textContent =
+        'Each video is downloaded and converted separately; the next download starts while the current one converts. ' +
+        'When the playlist finishes, the files are bundled into a single .zip (no extra compression); failed items are listed at the end.';
+    }
     items.push('Files are processed in this tab and packed into one .zip at the end; keep it open.');
-    confirmDetail.textContent =
-      'Each video is downloaded and converted separately; the next download starts while the current one converts. ' +
-      'When the playlist finishes, the files are bundled into a single .zip (no extra compression); failed items are listed at the end.';
     confirmList.replaceChildren(
       ...items.map((text) => {
         const li = document.createElement('li');
@@ -1572,6 +1610,9 @@ async function startPlaylistDownload(): Promise<void> {
   const totalDuration = selected.reduce((sum, item) => sum + (item.duration ?? 0), 0);
   const estimatedBytes =
     kind === 'audio' && allDurations && totalDuration > 0 ? Math.round((kbps * 1000 * totalDuration) / 8) : null;
+  // M4A (copy) is the only mode where parallelism pays off without CPU limits:
+  // add extra yt-dlp Workers when there are enough items and resources.
+  const poolSize = kind === 'copy' && selected.length >= 4 ? computeM4aPoolSize(selected.length) : 1;
 
   const confirmed = await confirmPlaylistDownload({
     count: selected.length,
@@ -1581,8 +1622,15 @@ async function startPlaylistDownload(): Promise<void> {
     totalDuration,
     allDurations,
     estimatedBytes,
+    parallelWorkers: poolSize > 1 ? poolSize : undefined,
   });
   if (!confirmed || busy) return;
+
+  if (poolSize > 1) {
+    const ran = await startParallelM4aPlaylist(selected, poolSize, config);
+    if (ran) return;
+    appendLog('app', 'Parallel workers unavailable; using the sequential playlist flow.');
+  }
 
   clearError();
   hideCanceled();
@@ -1719,7 +1767,7 @@ async function startPlaylistDownload(): Promise<void> {
     setBar(playlistBar, playlistFill, 1, 'done');
     playlistPercent.textContent = '100%';
     playlistDetail.textContent = `Packing ${done.length} file${done.length === 1 ? '' : 's'} into .zip…`;
-    await buildPlaylistZip(done, playlist.title);
+    await buildPlaylistZip(done, playlist?.title ?? 'playlist');
     if (token.canceled) throw new CancelledError();
     playlistDetail.textContent = `Done · ${done.length} file${done.length === 1 ? '' : 's'}${playlistZipUrl ? ' · .zip ready' : ''}${failed.length ? ` · ${failed.length} failed` : ''}`;
     renderPlaylistOutcome(done.length, failed);
@@ -1738,6 +1786,397 @@ async function startPlaylistDownload(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Parallel playlist download (M4A copy mode)
+
+interface PoolWorker {
+  id: number;
+  li: HTMLLIElement;
+  title: HTMLElement;
+  pct: HTMLElement;
+  bar: HTMLElement;
+  fill: HTMLElement;
+  detail: HTMLElement;
+  processed: number;
+  done: number;
+  failed: number;
+  lastName: string;
+}
+
+function createPoolWorkerRow(id: number): PoolWorker {
+  const li = document.createElement('li');
+  const head = document.createElement('div');
+  head.className = 'worker-head';
+  const title = document.createElement('span');
+  title.className = 'worker-title';
+  title.textContent = `Worker ${id}`;
+  const pct = document.createElement('span');
+  pct.className = 'worker-pct';
+  pct.textContent = 'idle';
+  head.append(title, pct);
+  const bar = document.createElement('div');
+  bar.className = 'bar';
+  bar.setAttribute('role', 'progressbar');
+  bar.setAttribute('aria-label', `Worker ${id} progress`);
+  bar.setAttribute('aria-valuemin', '0');
+  bar.setAttribute('aria-valuemax', '100');
+  const fill = document.createElement('span');
+  bar.append(fill);
+  const detail = document.createElement('p');
+  detail.className = 'detail';
+  detail.textContent = 'Waiting for an item…';
+  li.append(head, bar, detail);
+  setBar(bar, fill, null, 'pending');
+  return { id, li, title, pct, bar, fill, detail, processed: 0, done: 0, failed: 0, lastName: '' };
+}
+
+function updatePoolWorker(
+  worker: PoolWorker,
+  patch: { title?: string; pct?: string; detail?: string; ratio?: number | null; state?: BarState },
+): void {
+  if (patch.title !== undefined) worker.title.textContent = patch.title;
+  if (patch.pct !== undefined) worker.pct.textContent = patch.pct;
+  if (patch.detail !== undefined) worker.detail.textContent = patch.detail;
+  if (patch.state !== undefined) setBar(worker.bar, worker.fill, patch.ratio ?? null, patch.state);
+}
+
+/**
+ * Runs a selected playlist in M4A copy mode across `poolSize` independent
+ * yt-dlp runtimes (each its own Web Worker / Pyodide instance). One item per
+ * worker at a time, next item taken from the shared queue as soon as one
+ * finishes. Returns false only when the pool could not even start, so the
+ * caller can fall back to the sequential pipeline.
+ */
+async function startParallelM4aPlaylist(
+  selected: PlaylistItemState[],
+  poolSize: number,
+  config: ProxyConfig,
+): Promise<boolean> {
+  const total = selected.length;
+  if (poolSize <= 1 || total === 0) return false;
+
+  clearError();
+  hideCanceled();
+  clearResult();
+  clearPlaylistResults();
+  progressCard.hidden = false;
+  resetProgress();
+  playlistStep.hidden = false;
+  downloadStep.hidden = true;
+  convertStep.hidden = true;
+  workerList.hidden = false;
+  const workers = Array.from({ length: poolSize }, (_, i) => createPoolWorkerRow(i + 1));
+  workerList.replaceChildren(...workers.map((worker) => worker.li));
+  setBar(playlistBar, playlistFill, 0, 'running');
+  playlistPercent.textContent = '0%';
+  playlistDetail.textContent = `0 of ${total} · ${poolSize} parallel workers`;
+  progressCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+  const token: RunToken = { canceled: false, phase: 'download' };
+  currentRun = token;
+  phase = 'downloading';
+  setBusy(true);
+
+  // Worker 1 reuses the shared runtime; the others get their own instances.
+  // Extras are tracked so Cancel can terminate every worker immediately.
+  const extras: YtDlpRuntime[] = [];
+  for (let i = 1; i < poolSize; i++) extras.push(new YtDlpRuntime((line) => appendLog('yt-dlp', line)));
+  activePoolExtras = extras;
+  const runtimes: YtDlpRuntime[] = [runtime, ...extras];
+
+  const abort: { error: unknown | null } = { error: null };
+  let ytdlps: YtDlp[];
+  try {
+    const settled = await Promise.allSettled(runtimes.map((rt) => rt.get(config, cookiesText)));
+    if (token.canceled) return true;
+    const failedInit = settled.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failedInit) throw failedInit.reason;
+    ytdlps = settled.map((result) => (result as PromiseFulfilledResult<YtDlp>).value);
+  } catch (error) {
+    for (const extra of extras) {
+      try {
+        extra.terminate();
+      } catch {
+        /* already stopped */
+      }
+    }
+    if (activePoolExtras === extras) activePoolExtras = [];
+    if (currentRun === token) currentRun = null;
+    progressCard.hidden = true;
+    phase = playlist ? 'ready' : 'idle';
+    setBusy(false);
+    if (token.canceled) return true;
+    appendLog(
+      'app',
+      `Parallel workers could not start (${error instanceof Error ? error.message : String(error)}); using the sequential flow.`,
+    );
+    return false;
+  }
+
+  const done: Array<{ name: string; blob: Blob }> = [];
+  const failed: Array<{ title: string; error: string }> = [];
+  let nextIndex = 0;
+  let completed = 0;
+
+  const refreshPlaylistProgress = (): void => {
+    const ratio = total > 0 ? completed / total : 1;
+    setBar(playlistBar, playlistFill, ratio, completed >= total ? 'done' : 'running');
+    playlistPercent.textContent = formatPercent(ratio);
+    playlistDetail.textContent = `${completed} of ${total} · ${done.length} ready${failed.length ? ` · ${failed.length} failed` : ''}`;
+  };
+
+  const runPoolItem = async (
+    worker: PoolWorker,
+    ytdlp: YtDlp,
+    rt: YtDlpRuntime,
+    index: number,
+  ): Promise<'done' | 'failed'> => {
+    const item = selected[index]!;
+    const prefix = `Item ${index + 1} of ${total} · ${item.title} — `;
+    const isStopped = (): boolean => token.canceled || abort.error !== null;
+    updatePoolWorker(worker, {
+      title: `Worker ${worker.id} · ${item.title}`,
+      pct: '…',
+      detail: `${prefix}Loading video info…`,
+      ratio: null,
+      state: 'running',
+    });
+
+    try {
+      const info = await extractInfoWithRetry(ytdlp, item.url, {
+        isCancelled: isStopped,
+        useClientFallback: !cookiesText,
+        onRetry: (attempt, retries) => {
+          if (isStopped()) return;
+          appendLog('app', `YouTube bot check (item ${index + 1}, worker ${worker.id}); retry ${attempt}/${retries}`);
+          updatePoolWorker(worker, {
+            detail: `${prefix}Bot check. Retrying (${attempt} of ${retries})…`,
+            ratio: null,
+            state: 'running',
+          });
+        },
+      });
+      if (isStopped()) throw new CancelledError();
+
+      const source = pickAudioCopySource(info);
+      if (!source) throw new UserError('Format unavailable', 'No downloadable original audio for this video.');
+      const plan = buildCopyAudioPlan(info, source);
+      updatePoolWorker(worker, {
+        detail: `${prefix}Downloading original audio (${source.ext === 'm4a' ? 'AAC' : 'WebM/Opus'})…`,
+        ratio: null,
+        state: 'running',
+      });
+
+      const file = await downloadFormat(ytdlp, info, plan.formatIds[0]!, {
+        isCancelled: isStopped,
+        onRetry: (attempt, retries) => {
+          if (isStopped()) return;
+          appendLog(
+            'app',
+            `Download refused (403/bot check) on item ${index + 1}; retrying with a fresh extraction (${attempt}/${retries})`,
+          );
+          updatePoolWorker(worker, {
+            detail: `${prefix}Retrying with a fresh extraction (${attempt}/${retries})…`,
+            ratio: null,
+            state: 'running',
+          });
+        },
+        onProgress: (event) => {
+          if (isStopped() || event.type !== 'download') return;
+          if (event.status === 'finished') {
+            updatePoolWorker(worker, {
+              pct: formatPercent(1),
+              detail: `${prefix}Downloaded${event.downloadedBytes ? ` · ${formatBytes(event.downloadedBytes)}` : ''}`,
+              ratio: 1,
+              state: 'running',
+            });
+            return;
+          }
+          if (event.status !== 'downloading') return;
+          const { downloadedBytes, totalBytes, speed, eta } = event;
+          const ratio =
+            totalBytes !== null && totalBytes > 0 && downloadedBytes !== null
+              ? Math.min(1, Math.max(0, downloadedBytes / totalBytes))
+              : null;
+          const pieces = [
+            `${prefix}Downloaded`,
+            totalBytes !== null && downloadedBytes !== null
+              ? `${formatBytes(downloadedBytes)} of ${formatBytes(totalBytes)}`
+              : downloadedBytes !== null
+                ? formatBytes(downloadedBytes)
+                : '',
+            speed ? `${formatBytes(speed)}/s` : '',
+            eta ? `${formatEta(eta)} left` : '',
+          ].filter(Boolean);
+          updatePoolWorker(worker, {
+            pct: ratio === null ? '…' : formatPercent(ratio),
+            detail: pieces.join(' · '),
+            ratio,
+            state: 'running',
+          });
+        },
+      });
+
+      let data: Uint8Array = file.data;
+      if (plan.extractAudio) {
+        updatePoolWorker(worker, {
+          pct: '…',
+          detail: `${prefix}Extracting the original audio (no re-encode)…`,
+          ratio: null,
+          state: 'running',
+        });
+        const inputName = `input.${extOf(file.name, 'mp4')}`;
+        // One ffmpeg worker is shared by every pool worker; only extraction
+        // (progressive-MP4 fallback) touches it, so serialize those jobs.
+        data = await runConverterExclusive(() =>
+          converter.run({
+            inputs: [{ name: inputName, data: file.data }],
+            args: extractAudioArgs(inputName, 'output.m4a'),
+            outputName: 'output.m4a',
+            durationSeconds: info.duration ?? null,
+            onProgress: (progress) => {
+              if (isStopped()) return;
+              updatePoolWorker(worker, {
+                pct: progress.ratio === null ? '…' : formatPercent(progress.ratio),
+                detail: `${prefix}Extracting original audio (no re-encode)…`,
+                ratio: progress.ratio,
+                state: 'running',
+              });
+            },
+          }),
+        );
+      }
+      if (isStopped()) throw new CancelledError();
+
+      const blob = new Blob([data as BlobPart], { type: plan.mimeType });
+      const entry = { name: plan.fileName, url: URL.createObjectURL(blob) };
+      playlistResultUrls.push(entry);
+      // Each file gets its own Save link; the whole set is zipped once at the end.
+      addPlaylistResultRow(entry);
+      done.push({ name: plan.fileName, blob });
+      worker.lastName = plan.fileName;
+      appendLog('app', `Playlist item ${index + 1} done (worker ${worker.id}): ${plan.fileName}`);
+      updatePoolWorker(worker, {
+        pct: formatPercent(1),
+        detail: `${prefix}${plan.fileName}`,
+        ratio: 1,
+        state: 'done',
+      });
+      return 'done';
+    } catch (error) {
+      if (token.canceled) throw new CancelledError();
+      if (isTransientBotCheck(error) && abort.error === null) {
+        // A bot check / 429 is an IP or cookies problem: stop the whole run
+        // right away, including the other workers' in-flight downloads.
+        abort.error = error;
+        appendLog('app', `YouTube bot check (item ${index + 1}, worker ${worker.id}); stopping the other workers.`);
+        for (const other of runtimes) {
+          if (other === rt) continue;
+          try {
+            other.terminate();
+          } catch {
+            /* already stopped */
+          }
+        }
+        updatePoolWorker(worker, {
+          pct: 'stopped',
+          detail: `${prefix}Bot check — stopping the playlist.`,
+          ratio: null,
+          state: 'error',
+        });
+        throw new CancelledError();
+      }
+      if (abort.error !== null || error instanceof CancelledError) throw new CancelledError();
+      const errorInfo = explainError(error, { proxyUrl: config.url });
+      failed.push({ title: item.title, error: errorInfo.title });
+      appendLog('app', `Playlist item ${index + 1} failed: ${errorInfo.title}`);
+      updatePoolWorker(worker, {
+        pct: 'failed',
+        detail: `${prefix}${errorInfo.title}`,
+        ratio: null,
+        state: 'error',
+      });
+      return 'failed';
+    }
+  };
+
+  const runPoolWorker = async (worker: PoolWorker, ytdlp: YtDlp, rt: YtDlpRuntime): Promise<void> => {
+    while (!token.canceled && abort.error === null) {
+      const index = nextIndex++;
+      if (index >= total) break;
+      let outcome: 'done' | 'failed';
+      try {
+        outcome = await runPoolItem(worker, ytdlp, rt, index);
+      } catch {
+        // Canceled or aborted (bot check): the run-level handling below.
+        break;
+      }
+      worker.processed++;
+      if (outcome === 'done') worker.done++;
+      else worker.failed++;
+      completed++;
+      refreshPlaylistProgress();
+    }
+    if (!token.canceled && abort.error === null) {
+      if (worker.processed === 0) {
+        updatePoolWorker(worker, {
+          title: `Worker ${worker.id} · idle`,
+          pct: '—',
+          detail: 'No items left for this worker.',
+          ratio: null,
+          state: 'pending',
+        });
+      } else {
+        updatePoolWorker(worker, {
+          title: `Worker ${worker.id} · ${worker.done} of ${worker.processed} done`,
+          pct: worker.failed > 0 ? `${worker.failed} failed` : '100%',
+          detail: worker.lastName ? `Last file: ${worker.lastName}` : '',
+          ratio: 1,
+          state: worker.done > 0 ? 'done' : 'error',
+        });
+      }
+    }
+  };
+
+  try {
+    // Workers never throw: runPoolWorker catches per-item cancel/abort, so
+    // allSettled always resolves once every worker has stopped.
+    await Promise.allSettled(workers.map((worker, index) => runPoolWorker(worker, ytdlps[index]!, runtimes[index]!)));
+    if (token.canceled) return true;
+    if (abort.error !== null) throw abort.error;
+
+    completed = total;
+    refreshPlaylistProgress();
+    setBar(playlistBar, playlistFill, 1, 'done');
+    playlistPercent.textContent = '100%';
+    playlistDetail.textContent = `Packing ${done.length} file${done.length === 1 ? '' : 's'} into .zip…`;
+    await buildPlaylistZip(done, playlist?.title ?? 'playlist');
+    if (token.canceled) throw new CancelledError();
+    playlistDetail.textContent = `Done · ${done.length} file${done.length === 1 ? '' : 's'}${playlistZipUrl ? ' · .zip ready' : ''}${failed.length ? ` · ${failed.length} failed` : ''}`;
+    renderPlaylistOutcome(done.length, failed);
+    phase = 'ready';
+  } catch (error) {
+    if (token.canceled || error instanceof CancelledError) return true;
+    phase = 'ready';
+    renderPlaylistOutcome(done.length, failed);
+    showError(explainError(error, { proxyUrl: config.url, hasCookies: Boolean(cookiesText), cookiesRejected }));
+  } finally {
+    for (const extra of extras) {
+      try {
+        extra.terminate();
+      } catch {
+        /* already stopped */
+      }
+    }
+    if (activePoolExtras === extras) activePoolExtras = [];
+    if (currentRun === token) {
+      currentRun = null;
+      setBusy(false);
+    }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Cancel
 
 function cancelRun(): void {
@@ -1748,9 +2187,18 @@ function cancelRun(): void {
   embedPeer = null;
 
   // terminate() is the only way to stop in-flight work. With the pipeline a
-  // download and a conversion can run at once, so stop both workers.
+  // download and a conversion can run at once, so stop both workers; the
+  // parallel M4A pool adds extra yt-dlp workers that must stop too.
   runtime.terminate();
   converter.terminate();
+  for (const extra of activePoolExtras) {
+    try {
+      extra.terminate();
+    } catch {
+      /* already stopped */
+    }
+  }
+  activePoolExtras = [];
 
   engineStatus.hidden = true;
   progressCard.hidden = true;
