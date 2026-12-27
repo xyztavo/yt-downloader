@@ -3,26 +3,19 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Downloader pessoal de vídeos do YouTube (MP4) e áudio (MP3) que roda inteiramente no navegador",
+  "description": "Downloader pessoal de vídeos do YouTube (MP4/MP3/M4A) — app local em Go com UI embutida",
   "scripts": {
-    "prepare:assets": "node scripts/copy-assets.mjs",
-    "predev": "npm run prepare:assets",
     "dev": "vite",
-    "prebuild": "npm run prepare:assets",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "smoke:node": "node scripts/smoke-node.mjs",
     "server": "cd server && go run .",
     "build:server": "node scripts/embed-ui.mjs && cd server && go build -o ytd-server .",
     "app": "npm run build && npm run build:server",
     "test:server": "cd server && go test ./..."
   },
   "dependencies": {
-    "@ffmpeg/core": "0.13.0",
-    "@ffmpeg/ffmpeg": "0.13.0",
-    "@project516/yt-dlp-wasm": "0.9.2",
     "client-zip": "2.6.0"
   },
   "devDependencies": {

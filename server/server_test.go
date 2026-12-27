@@ -35,24 +35,6 @@ func TestOriginAllowed(t *testing.T) {
 	}
 }
 
-func TestProxyHosts(t *testing.T) {
-	cases := map[string]bool{
-		"www.youtube.com":          true,
-		"youtube.com":              true,
-		"youtu.be":                 true,
-		"rr1---sn.googlevideo.com": true,
-		"youtube.com.evil.example": false,
-		"google.com":               false,
-		"youtube.com..evil":        false,
-		"":                         false,
-	}
-	for host, want := range cases {
-		if got := isAllowedProxyHost(host); got != want {
-			t.Errorf("isAllowedProxyHost(%q) = %v, want %v", host, got, want)
-		}
-	}
-}
-
 func TestNormalizeInfoMarksMuxedHLSAsHTTPS(t *testing.T) {
 	raw := `{
 		"id": "abc123",
@@ -295,7 +277,7 @@ func TestIsUIRequest(t *testing.T) {
 	}{
 		{"GET", "/", true},
 		{"HEAD", "/assets/index-abc.js", true},
-		{"GET", "/?url=https%3A%2F%2Fwww.youtube.com%2F", false},
+		{"GET", "/?url=https%3A%2F%2Fwww.youtube.com%2F", true},
 		{"GET", "/api/health", false},
 		{"GET", "/api/jobs/x/file", false},
 		{"POST", "/api/jobs", false},
@@ -378,5 +360,15 @@ func TestServeLocalUIWithoutAuthAndAPIWithKey(t *testing.T) {
 	if rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Private-Network") != "true" ||
 		rec.Header().Get("Access-Control-Allow-Origin") != "https://xyztavo.github.io" {
 		t.Fatalf("preflight = %d headers=%v", rec.Code, rec.Header())
+	}
+}
+
+func TestMergeFormatExpressionAccepted(t *testing.T) {
+	// MP4 playlists with separate video/audio are sent as "video+audio" so the
+	// backend merges them with yt-dlp + ffmpeg; the job request must accept it.
+	for _, format := range []string{"299+258", "137+140", "18"} {
+		if !formatIDPattern.MatchString(format) {
+			t.Errorf("format %q rejected by formatIDPattern", format)
+		}
 	}
 }

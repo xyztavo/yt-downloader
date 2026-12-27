@@ -1,16 +1,14 @@
-// UI flow: analyze → download → convert → save.
-// No processing happens on a server: yt-dlp (Pyodide) and ffmpeg.wasm run in
-// Web Workers in the browser; only YouTube requests go through the proxy.
+// UI flow: analyze → download (native Go backend) → save.
+// All YouTube work (yt-dlp + ffmpeg) runs in the local Go backend; the browser
+// only displays progress, assembles the .zip and saves files.
 
 import './style.css';
 
-import type { BrowserFile, YtDlp, YtDlpProgress } from '@project516/yt-dlp-wasm';
 import { downloadZip } from 'client-zip';
 
 import { mp3BitrateFor, mp4IndexFor, parseAutoLink, parseInputCommand, type AutoLink } from './autostart';
-import { fetchCover, type CoverImage } from './cover';
 import { CancelledError, UserError, explainError, isTransientBotCheck, type ErrorInfo } from './errors';
-import { FfmpegConverter, extractAudioArgs, mp3Args, muxArgs, type ConversionProgress } from './ffmpeg';
+import type { BrowserFile, YtDlp, YtDlpProgress } from './ytdlp';
 import {
   MP3_BITRATES,
   audioCodecLabel,
@@ -36,6 +34,11 @@ import {
   getBackendMaxWorkers,
   proxyUrlProblem,
 } from './ytdlp';
+
+interface CoverImage {
+  name: string;
+  data: Uint8Array;
+}
 
 // ---------------------------------------------------------------------------
 // Elements
@@ -208,8 +211,6 @@ let lastRunSettings: { kind: Kind; kbps: Mp3Bitrate; videoTarget: string | null 
 const MAX_PLAYLIST_ITEMS = 500;
 /** Extra yt-dlp runtimes of a running parallel M4A playlist (terminated on cancel/end). */
 let activePoolExtras: YtDlpRuntime[] = [];
-/** Serializes work on the single ffmpeg worker (used by the parallel M4A pool). */
-let converterChain: Promise<unknown> = Promise.resolve();
 
 // MP4 target for playlists (per video, since formats differ from video to video).
 const PLAYLIST_MP4_TARGETS: Array<[string, string]> = [
@@ -278,7 +279,6 @@ function appendLog(prefix: 'yt-dlp' | 'ffmpeg' | 'app', raw: string): void {
 }
 
 const runtime = new YtDlpRuntime((line) => appendLog('yt-dlp', line));
-const converter = new FfmpegConverter((line) => appendLog('ffmpeg', line));
 
 // ---------------------------------------------------------------------------
 // Proxy settings
@@ -1014,12 +1014,6 @@ workersSelect.addEventListener('change', () => {
   }
 });
 
-function runConverterExclusive<T>(task: () => Promise<T>): Promise<T> {
-  const run = converterChain.then(task, task);
-  converterChain = run.catch(() => undefined);
-  return run;
-}
-
 function onDownloadProgress(
   event: Extract<YtDlpProgress, { type: 'download' }>,
   partIndex: number,
@@ -1055,40 +1049,6 @@ function onDownloadProgress(
   ].filter(Boolean);
   downloadDetail.textContent = prefix ? prefix + pieces.join(' · ') : pieces.join(' · ');
   postEmbedProgress('download', partRatio === null ? null : overall);
-}
-
-function beginConversion(label: string): void {
-  setBar(convertBar, convertFill, null, 'running');
-  convertPercent.textContent = '…';
-  convertDetail.textContent = label;
-  progressAnnounce.textContent = `${label}.`;
-  postEmbedProgress('convert', 0);
-}
-
-function onConversionProgress(progress: ConversionProgress, label: string): void {
-  if (progress.ratio === null) {
-    setBar(convertBar, convertFill, null, 'running');
-    convertPercent.textContent = '…';
-  } else {
-    setBar(convertBar, convertFill, progress.ratio, 'running');
-    convertPercent.textContent = formatPercent(progress.ratio);
-  }
-  convertDetail.textContent = label;
-  postEmbedProgress('convert', progress.ratio);
-}
-
-function elapsedText(milliseconds: number): string {
-  if (milliseconds < 1000) return `${Math.max(1, Math.round(milliseconds))} ms`;
-  const seconds = milliseconds / 1000;
-  return `${seconds.toFixed(seconds < 10 ? 1 : 0)} s`;
-}
-
-function finishConversion(doneLabel: string, startedAt: number): void {
-  setBar(convertBar, convertFill, 1, 'done');
-  convertPercent.textContent = '100%';
-  convertDetail.textContent = `${doneLabel} in ${elapsedText(performance.now() - startedAt)}`;
-  progressAnnounce.textContent = 'Conversion finished. File ready.';
-  postEmbedProgress('convert', 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1235,12 +1195,6 @@ function sendEmbedResult(data: Uint8Array, plan: DownloadPlan, info: YtInfo, cov
     }
     if (embedPeer === peer) embedPeer = null;
   }
-}
-
-function extOf(fileName: string, fallback: string): string {
-  const dot = fileName.lastIndexOf('.');
-  const ext = dot >= 0 ? fileName.slice(dot + 1).toLowerCase() : '';
-  return /^[a-z0-9]{1,5}$/.test(ext) ? ext : fallback;
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,7 +1367,20 @@ interface ItemOutput {
   embedCover: CoverImage | null;
 }
 
-/** Downloads the parts of one plan and updates the Download bar. */
+/**
+ * Formats requested from the backend. Separate video + audio MP4 plans are
+ * sent as one yt-dlp format expression ("299+258"): the backend downloads
+ * both and merges them with native ffmpeg (-c copy), so no browser converter
+ * is needed.
+ */
+function formatRequests(plan: DownloadPlan): string[] {
+  if (plan.kind === 'video' && plan.needsConversion && plan.formatIds.length > 1) {
+    return [plan.formatIds.join('+')];
+  }
+  return plan.formatIds;
+}
+
+/** Downloads the requested format(s) of one plan and updates the Download bar. */
 async function downloadParts(
   ytdlp: YtDlp,
   info: YtInfo,
@@ -1426,7 +1393,8 @@ async function downloadParts(
   refreshControls();
 
   let totalDownloaded = 0;
-  const totalParts = plan.formatIds.length;
+  const formatIds = formatRequests(plan);
+  const totalParts = formatIds.length;
   const parts: BrowserFile[] = [];
   for (let index = 0; index < totalParts; index++) {
     if (token.canceled) throw new CancelledError();
@@ -1435,7 +1403,7 @@ async function downloadParts(
       downloadDetail.textContent = `${prefix}Part ${index + 1}/${totalParts}${partLabel ? ` (${partLabel})` : ''}…`;
     }
 
-    const file = await downloadFormat(ytdlp, info, plan.formatIds[index]!, {
+    const file = await downloadFormat(ytdlp, info, formatIds[index]!, {
       isCancelled: () => token.canceled,
       // Backend asks the server to extract/encode the audio itself.
       audioOnly: plan.copyOnly === true && plan.extractAudio === true,
@@ -1466,9 +1434,13 @@ async function downloadParts(
   return parts;
 }
 
-/** Converts (or copies) the downloaded parts and updates the Convert bar. */
+/**
+ * Finishes one item. Everything that needs yt-dlp/ffmpeg (M4A extraction,
+ * MP3 encoding + tags/cover, MP4 merge/remux) already happened in the Go
+ * backend; the browser only reports what the server did and returns the bytes.
+ */
 async function convertParts(
-  info: YtInfo,
+  _info: YtInfo,
   plan: DownloadPlan,
   parts: BrowserFile[],
   token: RunToken,
@@ -1479,117 +1451,41 @@ async function convertParts(
   refreshControls();
   if (token.canceled) throw new CancelledError();
 
-  let output: Uint8Array;
-  let embedCover: CoverImage | null = null;
+  const first = parts[0];
+  if (!first) throw new UserError('Download failed', 'The backend returned no file.');
+  const output = first.data;
 
-  // Original audio copy mode: no MP3 encoding. Audio-only streams are copied
-  // directly (no ffmpeg at all); a muxed MP4 only has its AAC track extracted
-  // with -c:a copy (still no re-encode, under a second). In Go backend mode
-  // the server already does that extraction, so the browser receives a ready
-  // .m4a and skips its own ffmpeg.wasm step.
   if (plan.copyOnly) {
-    const first = parts[0]!;
-    const alreadyM4a = /\.m4a$/i.test(first.name) || first.mimeType === 'audio/mp4';
-    if (plan.extractAudio && !alreadyM4a) {
-      const inputName = `input.${extOf(first.name, 'mp4')}`;
-      const label = `${prefix}${plan.conversionLabel}`;
-      beginConversion(label);
-      const startedAt = performance.now();
-      output = await converter.run({
-        inputs: [{ name: inputName, data: first.data }],
-        args: extractAudioArgs(inputName, 'output.m4a'),
-        outputName: 'output.m4a',
-        durationSeconds: info.duration ?? null,
-        onProgress: (progress) => onConversionProgress(progress, label),
-      });
-      finishConversion(`${prefix}Audio extracted`, startedAt);
-    } else {
-      output = first.data;
-      setBar(convertBar, convertFill, 1, 'skipped');
-      convertPercent.textContent = '—';
-      convertDetail.textContent = `${prefix}${
-        plan.extractAudio ? 'Original audio extracted without re-encoding (server).' : `${plan.conversionLabel}.`
-      }`;
-      progressAnnounce.textContent = 'No conversion needed. File ready.';
-      postEmbedProgress('convert', 1);
-    }
-    return { data: output, embedCover };
-  }
-
-  const conversionLabel = `${prefix}${plan.conversionLabel}`;
-
-  if (plan.kind === 'video') {
+    setBar(convertBar, convertFill, 1, 'skipped');
+    convertPercent.textContent = '—';
+    convertDetail.textContent = `${prefix}${
+      plan.extractAudio ? 'Original audio extracted without re-encoding (server).' : `${plan.conversionLabel}.`
+    }`;
+    progressAnnounce.textContent = 'No conversion needed. File ready.';
+    postEmbedProgress('convert', 1);
+  } else if (plan.kind === 'video') {
     if (plan.needsConversion) {
-      const video = parts[0]!;
-      const audio = parts[1]!;
-      const videoName = `video.${extOf(video.name, 'mp4')}`;
-      const audioName = `audio.${extOf(audio.name, 'm4a')}`;
-      beginConversion(conversionLabel);
-      const startedAt = performance.now();
-      output = await converter.run({
-        inputs: [
-          { name: videoName, data: video.data },
-          { name: audioName, data: audio.data },
-        ],
-        args: muxArgs(videoName, audioName, 'output.mp4'),
-        outputName: 'output.mp4',
-        durationSeconds: info.duration ?? null,
-        onProgress: (progress) => onConversionProgress(progress, conversionLabel),
-      });
-      finishConversion(`${prefix}Merged`, startedAt);
+      setBar(convertBar, convertFill, 1, 'done');
+      convertPercent.textContent = '100%';
+      convertDetail.textContent = `${prefix}Video + audio merged without re-encoding (server).`;
+      progressAnnounce.textContent = 'Conversion finished. File ready.';
     } else {
-      output = parts[0]!.data;
       setBar(convertBar, convertFill, 1, 'skipped');
       convertPercent.textContent = '—';
       convertDetail.textContent = `${prefix}No conversion needed: MP4 already has audio.`;
       progressAnnounce.textContent = 'No conversion needed. File ready.';
-      postEmbedProgress('convert', 1);
     }
+    postEmbedProgress('convert', 1);
   } else {
-    const audio = parts[0]!;
     const kbps = plan.mp3Bitrate ?? 192;
-    // Go backend jobs already return a finished MP3 (yt-dlp -x with native
-    // ffmpeg, tags and cover): nothing for ffmpeg.wasm to do here.
-    const alreadyMp3 = /\.mp3$/i.test(audio.name) || audio.mimeType === 'audio/mpeg';
-    if (alreadyMp3) {
-      output = audio.data;
-      setBar(convertBar, convertFill, 1, 'done');
-      convertPercent.textContent = '100%';
-      convertDetail.textContent = `${prefix}MP3 ${kbps} kbps encoded on the server.`;
-      progressAnnounce.textContent = 'Conversion finished. File ready.';
-      postEmbedProgress('convert', 1);
-      return { data: output, embedCover };
-    }
-    const inputName = `audio.${extOf(audio.name, 'm4a')}`;
-    beginConversion(conversionLabel);
-
-    // Optional MP3 metadata: ID3 title/artist + the video thumbnail as cover art.
-    let cover: CoverImage | null = null;
-    if (plan.embedMetadata) {
-      cover = await fetchCover(info);
-      if (token.canceled) throw new CancelledError();
-      if (!cover) appendLog('app', 'Thumbnail unavailable; writing tags without cover.');
-    }
-    // ffmpeg takes ownership of the cover buffer; keep a copy for the embed reply.
-    embedCover = cover && embedPeer ? { name: cover.name, data: cover.data.slice() } : null;
-    const metadata = plan.embedMetadata
-      ? { title: info.title ?? '', artist: info.channel || info.uploader || '', coverName: cover?.name }
-      : undefined;
-    const inputs = [{ name: inputName, data: audio.data }];
-    if (cover) inputs.push({ name: cover.name, data: cover.data });
-
-    const startedAt = performance.now();
-    output = await converter.run({
-      inputs,
-      args: mp3Args(inputName, kbps, 'output.mp3', metadata),
-      outputName: 'output.mp3',
-      durationSeconds: info.duration ?? null,
-      onProgress: (progress) => onConversionProgress(progress, conversionLabel),
-    });
-    finishConversion(`${prefix}MP3 ${kbps} kbps`, startedAt);
+    setBar(convertBar, convertFill, 1, 'done');
+    convertPercent.textContent = '100%';
+    convertDetail.textContent = `${prefix}MP3 ${kbps} kbps encoded on the server.`;
+    progressAnnounce.textContent = 'Conversion finished. File ready.';
+    postEmbedProgress('convert', 1);
   }
 
-  return { data: output, embedCover };
+  return { data: output, embedCover: null };
 }
 
 async function startDownload(): Promise<void> {
@@ -2152,7 +2048,8 @@ async function startParallelPlaylist(
       if (!plan) throw new UserError('Format unavailable', 'No downloadable format for this video.');
       const chosenPlan = plan;
 
-      const totalParts = chosenPlan.formatIds.length;
+      const formatIds = formatRequests(chosenPlan);
+      const totalParts = formatIds.length;
       const parts: BrowserFile[] = [];
       const verb =
         kind === 'copy'
@@ -2172,7 +2069,7 @@ async function startParallelPlaylist(
           state: 'running',
         });
 
-        const file = await downloadFormat(ytdlp, info, chosenPlan.formatIds[partIndex]!, {
+        const file = await downloadFormat(ytdlp, info, formatIds[partIndex]!, {
           isCancelled: isStopped,
           audioOnly: chosenPlan.copyOnly === true && chosenPlan.extractAudio === true,
           mp3Bitrate:
@@ -2228,9 +2125,7 @@ async function startParallelPlaylist(
         ratio: null,
         state: 'running',
       });
-      // convertParts finishes instantly for server-ready files (.mp3/.m4a or
-      // muxed MP4) and serializes real ffmpeg.wasm work on the shared converter.
-      const result = await runConverterExclusive(() => convertParts(info, chosenPlan, parts, token, prefix));
+      const result = await convertParts(info, chosenPlan, parts, token, prefix);
       if (isStopped()) throw new CancelledError();
 
       const blob = new Blob([result.data as BlobPart], { type: chosenPlan.mimeType });
@@ -2518,11 +2413,9 @@ function cancelRun(): void {
   currentRun = null;
   embedPeer = null;
 
-  // terminate() is the only way to stop in-flight work. With the pipeline a
-  // download and a conversion can run at once, so stop both workers; the
-  // parallel M4A pool adds extra yt-dlp workers that must stop too.
+  // terminate() aborts in-flight API calls/jobs; the parallel playlist pool
+  // adds extra runtimes that must stop too.
   runtime.terminate();
-  converter.terminate();
   for (const extra of activePoolExtras) {
     try {
       extra.terminate();

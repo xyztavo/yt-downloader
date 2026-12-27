@@ -13,16 +13,48 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 )
 
 type Server struct {
-	cfg            *Config
-	engine         *Engine
-	jobs           *JobManager
-	mux            *http.ServeMux
-	proxyTransport *http.Transport
-	uiOverride     fs.FS
+	cfg        *Config
+	engine     *Engine
+	jobs       *JobManager
+	mux        *http.ServeMux
+	uiOverride fs.FS
+}
+
+func originAllowed(origin string, allowed []string) bool {
+	if origin == "" {
+		return false
+	}
+	for _, pattern := range allowed {
+		if pattern == "" || pattern == "*" {
+			continue
+		}
+		if strings.HasSuffix(pattern, ":*") {
+			prefix := strings.TrimSuffix(pattern, "*")
+			if strings.HasPrefix(origin, prefix) {
+				port := strings.TrimPrefix(origin, prefix)
+				if port != "" && isAllDigits(port) {
+					return true
+				}
+			}
+			continue
+		}
+		if origin == pattern {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllDigits(value string) bool {
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func sameKey(a, b string) bool {
@@ -250,16 +282,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("initialize engine: %v", err)
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = http.ProxyFromEnvironment
-	transport.ResponseHeaderTimeout = 120 * time.Second
-	transport.ForceAttemptHTTP2 = true
-
 	s := &Server{
-		cfg:            cfg,
-		engine:         engine,
-		jobs:           newJobManager(),
-		proxyTransport: transport,
+		cfg:    cfg,
+		engine: engine,
+		jobs:   newJobManager(),
 	}
 	s.mux = http.NewServeMux()
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
@@ -268,7 +294,7 @@ func main() {
 	s.mux.HandleFunc("GET /api/jobs/{id}/events", s.handleJobEvents)
 	s.mux.HandleFunc("GET /api/jobs/{id}/file", s.handleJobFile)
 	s.mux.HandleFunc("DELETE /api/jobs/{id}", s.handleDeleteJob)
-	s.mux.HandleFunc("/", s.handleRoot)
+	s.mux.HandleFunc("/", s.handleUI)
 
 	go s.cleanupJobsLoop()
 

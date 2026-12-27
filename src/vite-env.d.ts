@@ -1,9 +1,9 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
-  /** URL do Cloudflare Worker (ex.: https://yt-downloader-proxy.SEU-SUBDOMINIO.workers.dev/). */
+  /** URL do backend Go local (padrao http://127.0.0.1:8787/). */
   readonly VITE_PROXY_URL?: string;
-  /** Chave de acesso do proxy (a mesma de ACCESS_KEY no Worker). */
+  /** Chave de acesso do backend (a mesma de ACCESS_KEY). */
   readonly VITE_PROXY_KEY?: string;
   /** A partir de quantos MB o downloader pede confirmação antes de baixar. Padrão: 150. */
   readonly VITE_LARGE_FILE_MB?: string;

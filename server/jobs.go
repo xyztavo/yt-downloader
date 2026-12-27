@@ -420,6 +420,11 @@ func (s *Server) downloadAttempt(j *Job, st strategy, attemptDir, cookiePath str
 	if st.Client != "" {
 		args = append(args, "--extractor-args", "youtube:player_client="+st.Client)
 	}
+	if strings.Contains(j.Format, "+") {
+		// Separate video + audio expression (e.g. "299+258"): let yt-dlp
+		// download both and merge into MP4 with native ffmpeg (-c copy).
+		args = append(args, "--merge-output-format", "mp4")
+	}
 	if j.MP3Bitrate > 0 {
 		// Native yt-dlp postprocessing: extracts audio, encodes MP3 with
 		// libmp3lame and embeds ID3 metadata + the video thumbnail as cover.

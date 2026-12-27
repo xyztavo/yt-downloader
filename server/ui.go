@@ -56,9 +56,6 @@ func isUIRequest(r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
-	if r.URL.Query().Get("url") != "" {
-		return false
-	}
 	p := r.URL.Path
 	return p != "/api" && !strings.HasPrefix(p, "/api/")
 }
@@ -95,7 +92,7 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	fsys, embedded := s.uiFS()
+	fsys, _ := s.uiFS()
 	if fsys == nil {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -179,15 +176,4 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = io.Copy(w, f)
 	}
-	_ = embedded
-}
-
-// handleRoot keeps the legacy relay protocol (?url=...) for the Pyodide
-// fallback and serves the local web app for every other GET.
-func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Get("url") != "" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
-		s.handleProxy(w, r)
-		return
-	}
-	s.handleUI(w, r)
 }

@@ -1,21 +1,48 @@
-// Camada de acesso ao yt-dlp (Python + Pyodide em um Web Worker, via
-// @project516/yt-dlp-wasm). O Worker é criado pela própria biblioteca; aqui
-// cuidamos do ciclo de vida (reaproveitar, encerrar para cancelar, recriar).
-
-import {
-  createYtDlp,
-  type BrowserFile,
-  type YtDlp,
-  type YtDlpJsonOptions,
-  type YtDlpProgress,
-} from '@project516/yt-dlp-wasm';
+// Cliente HTTP para o backend Go local (server/ytd-server). Toda a extração,
+// download e pós-processamento (yt-dlp + ffmpeg nativos) rodam no servidor; o
+// navegador só conversa com a API em /api.
 
 import { CancelledError, UserError, isRetryableDownloadError, isTransientBotCheck } from './errors';
 import type { ProxyConfig, YtInfo } from './types';
 
-/** URL de um arquivo gerado em public/ (funciona com base relativa). */
-export function assetUrl(relativePath: string): string {
-  return new URL(relativePath, document.baseURI).href;
+export interface BrowserFile {
+  name: string;
+  data: Uint8Array;
+  mimeType: string;
+}
+
+export interface YtDlpProgress {
+  type: 'download';
+  status: 'downloading' | 'finished';
+  downloadedBytes: number | null;
+  totalBytes: number | null;
+  speed: number | null;
+  eta: number | null;
+  filename?: string | null;
+}
+
+export interface YtDlpJsonOptions {
+  format?: string;
+  noplaylist?: boolean;
+  extract_flat?: boolean;
+  extractor_args?: unknown;
+  fixup?: string;
+  outtmpl?: string;
+  audioOnly?: boolean;
+  mp3Bitrate?: number;
+  [key: string]: unknown;
+}
+
+/** Subset of the backend client used by the UI and tests. */
+export interface YtDlp {
+  extractInfo(url: string, options?: YtDlpJsonOptions): Promise<Record<string, any>>;
+  download(
+    input: string | Record<string, unknown>,
+    options?: YtDlpJsonOptions,
+    downloadOptions?: { onProgress?: (event: YtDlpProgress) => void },
+  ): Promise<BrowserFile[]>;
+  terminate(): void;
+  close(): Promise<void>;
 }
 
 /** Validates the proxy URL. Returns an error message or an empty string. */
@@ -41,9 +68,8 @@ export interface RuntimeLog {
 }
 
 // ---------------------------------------------------------------------------
-// Optional Go backend (server/ binary on :8787). When /api/health answers, the
-// browser uses lightweight HTTP calls instead of booting Pyodide Web Workers;
-// otherwise everything falls back to yt-dlp-wasm exactly as before.
+// Go backend client (server/ytd-server). /api/health must answer; otherwise
+// the local app tells the user to start the server.
 
 interface BackendHealth {
   ok?: boolean;
@@ -55,7 +81,7 @@ interface BackendHealth {
 const backendProbes = new Map<string, { promise: Promise<BackendHealth | null>; expires: number }>();
 let backendMaxWorkers = 0;
 
-/** Number of concurrent workers reported by the Go backend (0 = Pyodide mode). */
+/** Number of concurrent workers reported by the Go backend (0 = unreachable). */
 export function getBackendMaxWorkers(): number {
   return backendMaxWorkers;
 }
@@ -118,7 +144,7 @@ interface RemoteProgressEvent {
  * { onProgress }). One HTTP job per download; cancellation kills the native
  * yt-dlp process on the server.
  */
-class RemoteYtDlp {
+class RemoteYtDlp implements YtDlp {
   private readonly base: string;
   private readonly controllers = new Set<AbortController>();
   private readonly activeJobs = new Set<string>();
@@ -378,17 +404,13 @@ export class YtDlpRuntime {
     this.pendingToken = token;
     const promise = (async (): Promise<YtDlp> => {
       const backend = await probeBackend(config);
-      if (backend) {
-        return new RemoteYtDlp(config, cookies, (line) => this.onLog(line)) as unknown as YtDlp;
+      if (!backend) {
+        throw new UserError(
+          'Local backend not reachable',
+          `Could not reach the local Go backend at ${config.url}. Start it with ./server/ytd-server (or npm run server) and try again.`,
+        );
       }
-      return createYtDlp({
-        corsProxy: config.url,
-        corsProxyKey: config.key || undefined,
-        cookies: cookies || undefined,
-        snapshotURL: assetUrl('ytdlp/snapshot.bin'),
-        pyodideIndexURL: assetUrl('pyodide/'),
-        onLog: (line) => this.onLog(line),
-      });
+      return new RemoteYtDlp(config, cookies, (line) => this.onLog(line));
     })().then(
       (ytdlp) => {
         if (this.pendingToken !== token) {
@@ -555,28 +577,17 @@ export interface DownloadOptions {
   retries?: number;
   /** Called before retrying with a fresh extraction (1 = first retry). */
   onRetry?: (attempt: number, retries: number) => void;
-  /**
-   * Backend only (Go server): when the plan needs only the audio track of a
-   * muxed MP4, ask the server to extract it as .m4a (ffmpeg -c:a copy) before
-   * streaming it to the browser, instead of sending the whole video.
-   */
+  /** Ask the server to extract the audio track of a muxed MP4 as .m4a. */
   audioOnly?: boolean;
-  /**
-   * Backend only (Go server): encode MP3 natively on the server (yt-dlp -x
-   * with ffmpeg/libmp3lame, ID3 tags and thumbnail) and stream the finished
-   * .mp3, so the browser never runs its ffmpeg.wasm encoder.
-   */
+  /** Ask the server to encode MP3 natively (yt-dlp -x, tags + cover). */
   mp3Bitrate?: number;
 }
 
 /**
- * Baixa UM formato (um arquivo). Não pede merge nem postprocessamento ao
- * yt-dlp: juntar vídeo + áudio e converter para MP3 é papel do nosso
- * ffmpeg.wasm, com barra de progresso própria.
- *
- * O primeiro try reaproveita o info já analisado. Se o googlevideo responder
- * 403 (URL expirada ou presa ao IP do proxy) ou houver bot check/429, tenta de
- * novo passando a URL do vídeo: o yt-dlp extrai URLs novas e baixa na hora.
+ * Baixa UM formato (ou uma expressão de merge, ex. "299+258") pelo backend
+ * Go, com barra de progresso própria. O primeiro try reaproveita o info já
+ * analisado; 403/429/bot check tenta de novo passando a URL do vídeo para o
+ * yt-dlp extrair URLs novas.
  */
 export async function downloadFormat(
   ytdlp: YtDlp,
@@ -590,7 +601,7 @@ export async function downloadFormat(
   for (let attempt = 1; ; attempt++) {
     if (options.isCancelled()) throw new CancelledError();
     try {
-      const requestOptions: YtDlpJsonOptions & { audioOnly?: boolean; mp3Bitrate?: number } = {
+      const requestOptions: YtDlpJsonOptions = {
         format: formatId,
         noplaylist: true,
         fixup: 'never',

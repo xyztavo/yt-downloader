@@ -1,9 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { YtDlp } from '@project516/yt-dlp-wasm';
-
 import type { YtInfo } from '../src/types';
-import { downloadFormat } from '../src/ytdlp';
+import { downloadFormat, type YtDlp } from '../src/ytdlp';
 
 afterEach(() => {
   vi.useRealTimers();
