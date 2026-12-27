@@ -318,9 +318,14 @@ has both `v` and `list` stays a single video; use the `/playlist?list=` link to 
   replaced by one progress row per worker. In browser-only Pyodide mode the pool is M4A-only (4+ videos), with each
   worker as its own Pyodide instance capped at 4 by CPU cores/RAM (4 at 16 GB, 3 at 8 GB, 2 at 4 GB); MP3/MP4 there
   use the sequential pipeline (next item downloads while the current one converts). Workers take the next item from a
-  shared queue as soon as they finish. Cancel terminates every runtime/job; a bot check/429 or 403 stops the other
-  workers immediately and shows the usual error, keeping any files already finished. A single video (or browser mode
-  with fewer items than needed for a pool) uses the sequential pipeline.
+  shared queue as soon as they finish. Cancel terminates every runtime/job.
+- **Bot checks during a parallel run:** a bot check/rate limit no longer aborts the whole playlist. All workers share
+  a cooldown (8 s), the affected item is retried up to 3 times, and only 3 items failing in a row after those retries
+  stop the remaining workers. Items that truly fail are listed and skipped so the rest continues. Whatever finished
+  (including after an abort) is always packed into the `.zip`, and **Save .zip** (or the fallback Save all) delivers
+  all files at once; the worker list is a compact 2-column grid with ellipsized titles and a max height so 8 workers
+  do not eat the tab. A single video (or browser mode with fewer items than needed for a pool) uses the sequential
+  pipeline.
 - When the playlist finishes, its files are packed into one **`.zip`** (`Playlist title.zip`, stored without extra
   compression by `client-zip` 2.6.0, ZIP64 when needed) and saved once (the browser may ask to allow the download).
   The **Files ready** list shows the zip first (plus **Save .zip**) and every file with its own Save link; failed

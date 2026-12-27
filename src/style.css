@@ -484,35 +484,46 @@ select {
   font-size: 11px;
 }
 
-/* Parallel workers (playlist M4A) */
+/* Parallel workers (compact grid) */
 
 .worker-list {
-  margin: 14px 0 0;
-  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 6px 16px;
+  max-height: 280px;
+  overflow-y: auto;
+  margin: 12px 0 0;
+  padding: 0 4px 0 0;
   list-style: none;
 }
 
 .worker-list li {
-  padding: 9px 0;
-  border-bottom: 1px solid var(--line);
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.012);
 }
 
 .worker-head {
   display: flex;
   justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 5px;
+  gap: 8px;
+  margin-bottom: 4px;
   font-size: 12px;
 }
 
 .worker-title {
   min-width: 0;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .worker-pct {
   flex: none;
   color: var(--muted);
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -522,9 +533,33 @@ select {
 
 .worker-list .detail {
   min-height: 0;
-  margin-top: 5px;
+  margin-top: 4px;
+  overflow: hidden;
   color: var(--dim);
   font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worker-list li[data-state='pending'] {
+  opacity: 0.55;
+}
+
+.worker-list li[data-state='done'] {
+  border-color: transparent;
+  opacity: 0.55;
+}
+
+.worker-list li[data-state='done'] .bar {
+  display: none;
+}
+
+.worker-list li[data-state='error'] {
+  border-color: rgba(240, 82, 82, 0.35);
+}
+
+.worker-list li[data-state='error'] .detail {
+  color: #d98080;
 }
 
 /* Playlist */

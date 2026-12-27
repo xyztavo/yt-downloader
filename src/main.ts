@@ -1243,6 +1243,7 @@ async function analyze(rawUrl: string, auto: AutoLink | null = null): Promise<bo
     const info = await extractInfoWithRetry(ytdlp, url, {
       isCancelled: () => token.canceled,
       useClientFallback: true,
+      retries: getBackendMaxWorkers() > 0 ? 1 : undefined,
       onRetry: (attempt, retries) => {
         engineText.textContent = `Bot check. Retrying (${attempt} of ${retries})…`;
         appendLog('app', `YouTube bot check; retry ${attempt}/${retries}`);
@@ -1728,6 +1729,7 @@ async function startPlaylistDownload(): Promise<void> {
           info = await extractInfoWithRetry(ytdlp, item.url, {
             isCancelled: () => token.canceled,
             useClientFallback: true,
+            retries: getBackendMaxWorkers() > 0 ? 1 : undefined,
             onRetry: (attempt, retries) => {
               downloadDetail.textContent = `${prefix}Bot check. Retrying (${attempt} of ${retries})…`;
               appendLog('app', `YouTube bot check (playlist item ${index + 1}); retry ${attempt}/${retries}`);
@@ -1860,7 +1862,7 @@ function createPoolWorkerRow(id: number): PoolWorker {
   head.className = 'worker-head';
   const title = document.createElement('span');
   title.className = 'worker-title';
-  title.textContent = `Worker ${id}`;
+  title.textContent = `W${id}`;
   const pct = document.createElement('span');
   pct.className = 'worker-pct';
   pct.textContent = 'idle';
@@ -1875,8 +1877,9 @@ function createPoolWorkerRow(id: number): PoolWorker {
   bar.append(fill);
   const detail = document.createElement('p');
   detail.className = 'detail';
-  detail.textContent = 'Waiting for an item…';
+  detail.textContent = 'Waiting…';
   li.append(head, bar, detail);
+  li.dataset.state = 'pending';
   setBar(bar, fill, null, 'pending');
   return { id, li, title, pct, bar, fill, detail, processed: 0, done: 0, failed: 0, lastName: '' };
 }
@@ -1888,7 +1891,17 @@ function updatePoolWorker(
   if (patch.title !== undefined) worker.title.textContent = patch.title;
   if (patch.pct !== undefined) worker.pct.textContent = patch.pct;
   if (patch.detail !== undefined) worker.detail.textContent = patch.detail;
-  if (patch.state !== undefined) setBar(worker.bar, worker.fill, patch.ratio ?? null, patch.state);
+  if (patch.state !== undefined) {
+    worker.li.dataset.state = patch.state;
+    setBar(worker.bar, worker.fill, patch.ratio ?? null, patch.state);
+  }
+}
+
+/** Thrown by a pool item when YouTube asks for a bot check; retried after a cooldown. */
+class PoolBotCheckError extends Error {
+  constructor(readonly original: unknown) {
+    super('bot check');
+  }
 }
 
 /**
@@ -1974,6 +1987,23 @@ async function startParallelPlaylist(
   let nextIndex = 0;
   let completed = 0;
 
+  // Bot-check resilience: YouTube rate-limits bursts. A transient bot check no
+  // longer aborts the whole playlist; every worker cools down, the item is
+  // retried a few times, and only repeated failures on several items in a row
+  // stop the run. Anything already finished is still packed into the .zip.
+  const backendMode = getBackendMaxWorkers() > 0;
+  const BOT_COOLDOWN_MS = 8000;
+  const MAX_BOT_RETRIES = 3;
+  const MAX_CONSECUTIVE_BOT_FAILS = 3;
+  let cooldownUntil = 0;
+  let consecutiveBotFails = 0;
+  const waitCooldown = async (): Promise<void> => {
+    while (!token.canceled && Date.now() < cooldownUntil) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(0, cooldownUntil - Date.now()))));
+    }
+    if (token.canceled) throw new CancelledError();
+  };
+
   const refreshPlaylistProgress = (): void => {
     const ratio = total > 0 ? completed / total : 1;
     setBar(playlistBar, playlistFill, ratio, completed >= total ? 'done' : 'running');
@@ -1984,14 +2014,13 @@ async function startParallelPlaylist(
   const runPoolItem = async (
     worker: PoolWorker,
     ytdlp: YtDlp,
-    rt: YtDlpRuntime,
     index: number,
   ): Promise<'done' | 'failed'> => {
     const item = selected[index]!;
-    const prefix = `Item ${index + 1} of ${total} · ${item.title} — `;
+    const prefix = `Item ${index + 1}/${total} · `;
     const isStopped = (): boolean => token.canceled || abort.error !== null;
     updatePoolWorker(worker, {
-      title: `Worker ${worker.id} · ${item.title}`,
+      title: `W${worker.id} · ${item.title}`,
       pct: '…',
       detail: `${prefix}Loading video info…`,
       ratio: null,
@@ -2002,6 +2031,9 @@ async function startParallelPlaylist(
       const info = await extractInfoWithRetry(ytdlp, item.url, {
         isCancelled: isStopped,
         useClientFallback: true,
+        // The Go backend already walks its own client fallbacks; extra client
+        // retries here would just multiply the wait. The pool's cooldown owns retries.
+        retries: backendMode ? 1 : undefined,
         onRetry: (attempt, retries) => {
           if (isStopped()) return;
           appendLog('app', `YouTube bot check (item ${index + 1}, worker ${worker.id}); retry ${attempt}/${retries}`);
@@ -2127,27 +2159,7 @@ async function startParallelPlaylist(
       return 'done';
     } catch (error) {
       if (token.canceled) throw new CancelledError();
-      if (isTransientBotCheck(error) && abort.error === null) {
-        // A bot check / 429 is an IP or cookies problem: stop the whole run
-        // right away, including the other workers' in-flight downloads.
-        abort.error = error;
-        appendLog('app', `YouTube bot check (item ${index + 1}, worker ${worker.id}); stopping the other workers.`);
-        for (const other of runtimes) {
-          if (other === rt) continue;
-          try {
-            other.terminate();
-          } catch {
-            /* already stopped */
-          }
-        }
-        updatePoolWorker(worker, {
-          pct: 'stopped',
-          detail: `${prefix}Bot check — stopping the playlist.`,
-          ratio: null,
-          state: 'error',
-        });
-        throw new CancelledError();
-      }
+      if (isTransientBotCheck(error)) throw new PoolBotCheckError(error);
       if (abort.error !== null || error instanceof CancelledError) throw new CancelledError();
       const errorInfo = explainError(error, { proxyUrl: config.url });
       failed.push({ title: item.title, error: errorInfo.title });
@@ -2164,39 +2176,116 @@ async function startParallelPlaylist(
 
   const runPoolWorker = async (worker: PoolWorker, ytdlp: YtDlp, rt: YtDlpRuntime): Promise<void> => {
     while (!token.canceled && abort.error === null) {
+      if (Date.now() < cooldownUntil) {
+        try {
+          await waitCooldown();
+        } catch {
+          break;
+        }
+      }
+      if (token.canceled || abort.error !== null) break;
       const index = nextIndex++;
       if (index >= total) break;
-      let outcome: 'done' | 'failed';
-      try {
-        outcome = await runPoolItem(worker, ytdlp, rt, index);
-      } catch {
-        // Canceled or aborted (bot check): the run-level handling below.
-        break;
+      const item = selected[index]!;
+      let outcome: 'done' | 'failed' | null = null;
+      let botTries = 0;
+      while (outcome === null && !token.canceled && abort.error === null) {
+        try {
+          outcome = await runPoolItem(worker, ytdlp, index);
+        } catch (error) {
+          if (error instanceof PoolBotCheckError) {
+            botTries++;
+            if (botTries > MAX_BOT_RETRIES) {
+              consecutiveBotFails++;
+              appendLog(
+                'app',
+                `Playlist item ${index + 1}: bot check persisted after ${MAX_BOT_RETRIES} cooldown retries`,
+              );
+              failed.push({ title: item.title, error: 'Bot check / rate limit' });
+              updatePoolWorker(worker, {
+                pct: 'failed',
+                detail: `Item ${index + 1}/${total} · Bot check — skipped after ${MAX_BOT_RETRIES} retries`,
+                ratio: null,
+                state: 'error',
+              });
+              outcome = 'failed';
+              if (consecutiveBotFails >= MAX_CONSECUTIVE_BOT_FAILS && abort.error === null) {
+                abort.error = error.original ?? error;
+                appendLog(
+                  'app',
+                  `Bot check persisted on ${consecutiveBotFails} items in a row; stopping the remaining workers.`,
+                );
+                for (const other of runtimes) {
+                  if (other === rt) continue;
+                  try {
+                    other.terminate();
+                  } catch {
+                    /* already stopped */
+                  }
+                }
+              }
+              break;
+            }
+            cooldownUntil = Math.max(cooldownUntil, Date.now() + BOT_COOLDOWN_MS);
+            appendLog(
+              'app',
+              `Playlist item ${index + 1}: bot check; cooling down ${BOT_COOLDOWN_MS / 1000}s before retry ${botTries}/${MAX_BOT_RETRIES}`,
+            );
+            updatePoolWorker(worker, {
+              pct: 'wait',
+              detail: `Item ${index + 1}/${total} · Bot check — cooling down, retry ${botTries}/${MAX_BOT_RETRIES}…`,
+              ratio: null,
+              state: 'running',
+            });
+            try {
+              await waitCooldown();
+            } catch {
+              break;
+            }
+            continue;
+          }
+          // Canceled or aborted elsewhere: stop this worker quietly.
+          break;
+        }
       }
+      if (outcome === null) break;
+      if (outcome === 'done') consecutiveBotFails = 0;
       worker.processed++;
       if (outcome === 'done') worker.done++;
       else worker.failed++;
       completed++;
       refreshPlaylistProgress();
     }
-    if (!token.canceled && abort.error === null) {
-      if (worker.processed === 0) {
+    if (token.canceled) return;
+    const rowState = worker.li.dataset.state;
+    if (abort.error !== null) {
+      if (rowState !== 'done' && rowState !== 'error') {
         updatePoolWorker(worker, {
-          title: `Worker ${worker.id} · idle`,
+          title: `W${worker.id} · stopped`,
           pct: '—',
-          detail: 'No items left for this worker.',
+          detail: 'Stopped after bot check / rate limit.',
           ratio: null,
-          state: 'pending',
-        });
-      } else {
-        updatePoolWorker(worker, {
-          title: `Worker ${worker.id} · ${worker.done} of ${worker.processed} done`,
-          pct: worker.failed > 0 ? `${worker.failed} failed` : '100%',
-          detail: worker.lastName ? `Last file: ${worker.lastName}` : '',
-          ratio: 1,
-          state: worker.done > 0 ? 'done' : 'error',
+          state: 'skipped',
         });
       }
+      return;
+    }
+    if (worker.processed === 0) {
+      updatePoolWorker(worker, {
+        title: `W${worker.id} · idle`,
+        pct: '—',
+        detail: 'No items left for this worker.',
+        ratio: null,
+        state: 'pending',
+      });
+    } else {
+      updatePoolWorker(worker, {
+        title: `W${worker.id} · ${worker.done}/${worker.processed} done`,
+        pct: worker.failed > 0 ? `${worker.failed} failed` : '100%',
+        detail: worker.lastName ? `Last: ${worker.lastName}` : '',
+        ratio: 1,
+        state: worker.done > 0 ? 'done' : 'error',
+      });
     }
   };
 
@@ -2205,15 +2294,35 @@ async function startParallelPlaylist(
     // allSettled always resolves once every worker has stopped.
     await Promise.allSettled(workers.map((worker, index) => runPoolWorker(worker, ytdlps[index]!, runtimes[index]!)));
     if (token.canceled) return true;
-    if (abort.error !== null) throw abort.error;
+
+    const abortedError = abort.error;
+    if (done.length > 0) {
+      // Package whatever finished, even if a bot check stopped the rest.
+      const ratio = total > 0 ? completed / total : 0;
+      setBar(playlistBar, playlistFill, ratio, abortedError !== null ? 'error' : 'running');
+      playlistPercent.textContent = formatPercent(ratio);
+      playlistDetail.textContent = `Packing ${done.length} file${done.length === 1 ? '' : 's'} into .zip…`;
+      await buildPlaylistZip(done, playlist?.title ?? 'playlist');
+      if (token.canceled) throw new CancelledError();
+    }
+
+    if (abortedError !== null) {
+      const processedCount = done.length + failed.length;
+      const skipped = Math.max(0, total - processedCount);
+      const ratio = total > 0 ? processedCount / total : 0;
+      setBar(playlistBar, playlistFill, ratio, 'error');
+      playlistPercent.textContent = formatPercent(ratio);
+      playlistDetail.textContent = `Stopped · ${done.length} ready${failed.length ? ` · ${failed.length} failed` : ''}${skipped ? ` · ${skipped} not downloaded` : ''}${playlistZipUrl ? ' · .zip ready' : ''}`;
+      renderPlaylistOutcome(done.length, failed);
+      phase = 'ready';
+      showError(explainError(abortedError, { proxyUrl: config.url, hasCookies: Boolean(cookiesText), cookiesRejected }));
+      return true;
+    }
 
     completed = total;
     refreshPlaylistProgress();
     setBar(playlistBar, playlistFill, 1, 'done');
     playlistPercent.textContent = '100%';
-    playlistDetail.textContent = `Packing ${done.length} file${done.length === 1 ? '' : 's'} into .zip…`;
-    await buildPlaylistZip(done, playlist?.title ?? 'playlist');
-    if (token.canceled) throw new CancelledError();
     playlistDetail.textContent = `Done · ${done.length} file${done.length === 1 ? '' : 's'}${playlistZipUrl ? ' · .zip ready' : ''}${failed.length ? ` · ${failed.length} failed` : ''}`;
     renderPlaylistOutcome(done.length, failed);
     phase = 'ready';
@@ -2473,7 +2582,12 @@ playlistList.addEventListener('change', (event) => {
 playlistAllBtn.addEventListener('click', () => setAllPlaylistItems(true));
 playlistNoneBtn.addEventListener('click', () => setAllPlaylistItems(false));
 playlistSaveAllBtn.addEventListener('click', () => {
-  if (playlistZipUrl) triggerSave(playlistZipUrl, playlistZipName);
+  if (playlistZipUrl) {
+    triggerSave(playlistZipUrl, playlistZipName);
+    return;
+  }
+  // No .zip (e.g. canceled or zip failed): save the finished files instead.
+  for (const entry of playlistResultUrls) triggerSave(entry.url, entry.name);
 });
 
 qualitySelect.addEventListener('change', updatePlanView);
