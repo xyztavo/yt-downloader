@@ -70,6 +70,9 @@ const playlistMeta = $('playlist-meta');
 const playlistList = $('playlist-list');
 const playlistAllBtn = $<HTMLButtonElement>('playlist-all');
 const playlistNoneBtn = $<HTMLButtonElement>('playlist-none');
+const playlistWorkersRow = $('playlist-workers-row');
+const workersSelect = $<HTMLSelectElement>('workers');
+const workersHint = $('workers-hint');
 
 const optionsCard = $('options-card');
 const tabVideo = $<HTMLButtonElement>('tab-video');
@@ -654,6 +657,7 @@ function populatePlaylistOptions(auto: AutoLink | null): void {
   optionsCard.hidden = false;
   syncTabs();
   updatePlanView();
+  populateWorkersSelect();
 }
 
 function renderPlaylist(data: { title: string; channel: string; entries: Array<{ videoId: string; url: string; title: string; duration: number | null }> }): void {
@@ -922,26 +926,73 @@ function resetProgress(): void {
   resetItemProgress();
 }
 
-/** Parallel playlist workers: up to 8 with the Go backend, otherwise 2-4 light M4A slots, capped by cores/RAM. */
+const WORKERS_KEY = 'yt-downloader:workers';
+const MAX_WORKERS = 32;
+const DEFAULT_BACKEND_WORKERS = 8;
+
+/** Parallel playlist workers: backend-reported MAX_WORKERS (up to 32); Pyodide 2-4 light M4A slots. */
 function computePlaylistPoolSize(itemCount: number): number {
+  const backendMax = getBackendMaxWorkers();
+  if (backendMax > 0) {
+    // Backend workers are server-side jobs (no browser RAM cost): use the
+    // server's configured MAX_WORKERS, capped at 32 and at the item count.
+    return Math.max(1, Math.min(MAX_WORKERS, backendMax, itemCount));
+  }
   const cores = navigator.hardwareConcurrency || 4;
   const memoryGb = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
   let size = Math.min(4, Math.max(1, cores - 1));
   if (typeof memoryGb === 'number') {
     size = Math.min(size, memoryGb >= 16 ? 4 : memoryGb >= 8 ? 3 : memoryGb >= 4 ? 2 : 1);
   }
-  // Go backend mode: workers are server-side jobs, not Pyodide instances, so
-  // the pool can use the server's MAX_WORKERS (up to 8) without browser RAM cost.
-  const backendMax = getBackendMaxWorkers();
-  if (backendMax > 0) {
-    let serverSize = Math.min(backendMax, 8, Math.max(2, cores - 1));
-    if (typeof memoryGb === 'number') {
-      serverSize = Math.min(serverSize, memoryGb >= 16 ? 8 : memoryGb >= 8 ? 6 : memoryGb >= 4 ? 3 : 2);
-    }
-    size = Math.max(size, serverSize);
-  }
   return Math.max(1, Math.min(size, itemCount));
 }
+
+/**
+ * Fills the playlist "Parallel workers" selector from the backend's reported
+ * MAX_WORKERS. The pool can be scaled down for fewer bot checks or up to the
+ * server limit; the chosen value is remembered in localStorage.
+ */
+function populateWorkersSelect(): void {
+  const backendMax = Math.min(MAX_WORKERS, getBackendMaxWorkers());
+  if (!playlist || backendMax < 2) {
+    playlistWorkersRow.hidden = true;
+    workersSelect.replaceChildren();
+    return;
+  }
+  let remembered = 0;
+  try {
+    remembered = Number(localStorage.getItem(WORKERS_KEY)) || 0;
+  } catch {
+    /* private mode */
+  }
+  const options: HTMLOptionElement[] = [];
+  for (let n = 1; n <= backendMax; n++) {
+    const option = document.createElement('option');
+    option.value = String(n);
+    option.textContent = String(n);
+    options.push(option);
+  }
+  workersSelect.replaceChildren(...options);
+  const preferred = remembered >= 1 && remembered <= backendMax ? remembered : Math.min(backendMax, DEFAULT_BACKEND_WORKERS);
+  workersSelect.value = String(preferred);
+  workersHint.textContent = `up to ${backendMax} native jobs (server MAX_WORKERS)`;
+  playlistWorkersRow.hidden = false;
+}
+
+function selectedWorkers(): number {
+  const backendMax = Math.min(MAX_WORKERS, getBackendMaxWorkers());
+  const raw = Number(workersSelect.value);
+  if (backendMax >= 2 && Number.isFinite(raw) && raw >= 1) return Math.min(backendMax, Math.floor(raw));
+  return backendMax;
+}
+
+workersSelect.addEventListener('change', () => {
+  try {
+    localStorage.setItem(WORKERS_KEY, String(selectedWorkers()));
+  } catch {
+    /* private mode */
+  }
+});
 
 function runConverterExclusive<T>(task: () => Promise<T>): Promise<T> {
   const run = converterChain.then(task, task);
@@ -1043,6 +1094,7 @@ function refreshControls(): void {
   tabCopy.disabled = busy || !copyAvailable;
   playlistAllBtn.disabled = busy;
   playlistNoneBtn.disabled = busy;
+  workersSelect.disabled = busy;
   playlistSaveAllBtn.disabled = busy;
 
   const playlistCount = playlist ? selectedPlaylistItems().length : 0;
@@ -1180,6 +1232,8 @@ function resetForNewAnalysis(): void {
   copySource = null;
   currentPlan = null;
   playlist = null;
+  playlistWorkersRow.hidden = true;
+  workersSelect.replaceChildren();
   activeKind = 'video';
   optionsCard.hidden = true;
   mediaCard.hidden = true;
@@ -1665,7 +1719,11 @@ async function startPlaylistDownload(): Promise<void> {
   // Pyodide mode the pool stays limited to M4A copy (2-4 lightweight Workers).
   const backendWorkers = getBackendMaxWorkers();
   const poolEligible = (kind === 'copy' && selected.length >= 4) || (backendWorkers > 0 && selected.length >= 2);
-  const poolSize = poolEligible ? computePlaylistPoolSize(selected.length) : 1;
+  const poolSize = poolEligible
+    ? backendWorkers > 0
+      ? Math.max(1, Math.min(selected.length, selectedWorkers()))
+      : computePlaylistPoolSize(selected.length)
+    : 1;
 
   const confirmed = await confirmPlaylistDownload({
     count: selected.length,

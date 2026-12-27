@@ -141,8 +141,11 @@ npm run app                         # npm run build + embed dist into server/ui 
 - Looks for `yt-dlp` in `YTDLP_PATH`, PATH, then `~/.cache/yt-downloader/yt-dlp`; if missing it downloads the official
   standalone `yt-dlp` release there. It also needs `ffmpeg` (MP3/MP4, HLS remux, M4A extraction) and Node/Deno/Bun as
   yt-dlp's JS runtime.
-- `MAX_WORKERS` caps concurrent native `yt-dlp` processes; each job runs in its own goroutine and streams progress as
-  NDJSON (`POST /api/extract`, `POST /api/jobs`, `GET /api/jobs/{id}/events`, `/file`, `DELETE`).
+- `MAX_WORKERS` caps concurrent native `yt-dlp` processes (1–32; default 8); each job runs in its own goroutine and
+  streams progress as NDJSON (`POST /api/extract`, `POST /api/jobs`, `GET /api/jobs/{id}/events`, `/file`, `DELETE`).
+  Raise it in the env file (e.g. `MAX_WORKERS=16`) and restart the service; the playlist UI then shows a **Parallel
+  workers** selector offering 1…`MAX_WORKERS` (defaulting to `min(8, MAX_WORKERS)`, remembered in localStorage).
+  More workers mean faster batches but more RAM and a higher chance of YouTube rate limits/bot checks.
 - M4A copy mode: audio-only formats are copied directly; when only muxed formats exist (the `web_embedded` fallback),
   the picker chooses AAC-LC from the smallest muxed stream, and the job extracts it with `ffmpeg -vn -c:a copy` into
   `.m4a` on the server (`audioOnly: true`) before streaming it to the browser.
@@ -313,7 +316,7 @@ has both `v` and `list` stays a single video; use the `/playlist?list=` link to 
   conversion. Downloading/decoding of item *i+1* starts as soon as item *i* begins converting (yt-dlp and ffmpeg
   run in separate Web Workers), so the next download overlaps the current MP3 encode. Cancel stops both workers.
 - **Parallel playlists:** with the Go backend, any mode (MP3, MP4 or M4A) with 2+ selected videos runs a pool of up
-  to 8 queue slots; each slot drives native server jobs (bounded by `MAX_WORKERS`), so downloads and conversions of
+  to `MAX_WORKERS` queue slots (chosen in the **Parallel workers** selector, up to 32); each slot drives native server jobs, so downloads and conversions of
   several items happen at the same time and the browser receives finished files. The Download/Convert bars are
   replaced by one progress row per worker. In browser-only Pyodide mode the pool is M4A-only (4+ videos), with each
   worker as its own Pyodide instance capped at 4 by CPU cores/RAM (4 at 16 GB, 3 at 8 GB, 2 at 4 GB); MP3/MP4 there
