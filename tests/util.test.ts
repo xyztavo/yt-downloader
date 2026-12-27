@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { cleanLogLine, formatBytes, formatDuration, formatEta, formatPercent } from '../src/util';
+import { cleanLogLine, formatBytes, formatDuration, formatEta, formatPercent, uniqueFileName } from '../src/util';
 
 describe('formatBytes', () => {
   it('formats binary units with English decimals', () => {
@@ -42,6 +42,18 @@ describe('formatEta / formatPercent', () => {
     expect(formatPercent(1.2)).toBe('100%');
     expect(formatPercent(-1)).toBe('0%');
     expect(formatPercent(null)).toBe('');
+  });
+});
+
+describe('uniqueFileName', () => {
+  it('keeps first names and adds a counter for duplicates', () => {
+    const used = new Set<string>();
+    expect(uniqueFileName('Song.mp3', used)).toBe('Song.mp3');
+    expect(uniqueFileName('Song.mp3', used)).toBe('Song (2).mp3');
+    expect(uniqueFileName('song.MP3', used)).toBe('song (3).MP3');
+    expect(uniqueFileName('Other.mp3', used)).toBe('Other.mp3');
+    expect(uniqueFileName('NoExt', used)).toBe('NoExt');
+    expect(uniqueFileName('NoExt', used)).toBe('NoExt (2)');
   });
 });
 

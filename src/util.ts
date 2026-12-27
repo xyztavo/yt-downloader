@@ -40,6 +40,26 @@ export function formatPercent(ratio: number | null | undefined): string {
   return `${Math.round(Math.min(1, Math.max(0, ratio)) * 100)}%`;
 }
 
+/** Makes a file name unique inside a set (case-insensitive), adding " (2)", " (3)"… */
+export function uniqueFileName(name: string, used: Set<string>): string {
+  const key = name.toLowerCase();
+  if (!used.has(key)) {
+    used.add(key);
+    return name;
+  }
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  let n = 2;
+  let candidate = `${stem} (${n})${ext}`;
+  while (used.has(candidate.toLowerCase())) {
+    n++;
+    candidate = `${stem} (${n})${ext}`;
+  }
+  used.add(candidate.toLowerCase());
+  return candidate;
+}
+
 /** Strips ANSI color codes and "ERROR:" prefixes from yt-dlp/ffmpeg logs. */
 export function cleanLogLine(line: string): string {
   return line

@@ -5,6 +5,7 @@
 import './style.css';
 
 import type { BrowserFile, YtDlp, YtDlpProgress } from '@project516/yt-dlp-wasm';
+import { downloadZip } from 'client-zip';
 
 import { mp3BitrateFor, mp4IndexFor, parseAutoLink, parseInputCommand, type AutoLink } from './autostart';
 import { fetchCover, type CoverImage } from './cover';
@@ -18,11 +19,12 @@ import {
   formatBitrateKbps,
   pickMp3Source,
   pickMp4Options,
+  safeTitle,
   type DownloadPlan,
   type Mp3Bitrate,
 } from './formats';
 import type { Mp3Source, Mp4Option, ProxyConfig, YtInfo } from './types';
-import { cleanLogLine, formatBytes, formatDuration, formatEta, formatPercent } from './util';
+import { cleanLogLine, formatBytes, formatDuration, formatEta, formatPercent, uniqueFileName } from './util';
 import {
   YtDlpRuntime,
   downloadFormat,
@@ -180,6 +182,8 @@ interface PlaylistState {
 }
 let playlist: PlaylistState | null = null;
 let playlistResultUrls: Array<{ name: string; url: string }> = [];
+let playlistZipUrl: string | null = null;
+let playlistZipName = '';
 const MAX_PLAYLIST_ITEMS = 500;
 
 // MP4 target for playlists (per video, since formats differ from video to video).
@@ -652,13 +656,29 @@ function setAllPlaylistItems(selected: boolean): void {
 function clearPlaylistResults(): void {
   for (const entry of playlistResultUrls) URL.revokeObjectURL(entry.url);
   playlistResultUrls = [];
+  playlistZipUrl = null;
+  playlistZipName = '';
   playlistResultList.replaceChildren();
   playlistResultFailed.replaceChildren();
   playlistResultFailed.hidden = true;
   playlistResultCard.hidden = true;
 }
 
-function addPlaylistResultRow(entry: { name: string; url: string }): void {
+function triggerSave(url: string, name: string): void {
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.style.display = 'none';
+  document.body.append(link);
+  try {
+    link.click();
+  } catch {
+    /* the Save link stays available */
+  }
+  link.remove();
+}
+
+function addPlaylistResultRow(entry: { name: string; url: string }, options: { autoSave?: boolean; prepend?: boolean } = {}): void {
   const li = document.createElement('li');
   const name = document.createElement('span');
   name.className = 'pl-name';
@@ -668,16 +688,45 @@ function addPlaylistResultRow(entry: { name: string; url: string }): void {
   link.href = entry.url;
   link.download = entry.name;
   link.textContent = 'Save';
-  // Clicking saves just like the browser's normal download; failures are ignored.
-  link.addEventListener('click', () => { /* native anchor download */ });
   li.append(name, link);
-  playlistResultList.append(li);
+  if (options.prepend) playlistResultList.prepend(li);
+  else playlistResultList.append(li);
   playlistResultCard.hidden = false;
-  // Try to save each file as soon as it is ready (browsers may ask to allow multiple downloads).
+  if (options.autoSave) {
+    try {
+      link.click();
+    } catch {
+      /* the Save link stays available */
+    }
+  }
+}
+
+/** Packs the finished playlist files into one .zip (stored, no recompression). */
+async function buildPlaylistZip(done: Array<{ name: string; blob: Blob }>, title: string): Promise<void> {
+  if (done.length === 0) return;
+  const used = new Set<string>();
+  const files = done.map((item) => ({
+    name: uniqueFileName(item.name, used),
+    input: item.blob,
+    lastModified: new Date(),
+  }));
+  const zipName = `${safeTitle(title, 'playlist')}.zip`;
   try {
-    link.click();
-  } catch {
-    /* the Save link stays available */
+    const zipBlob = await downloadZip(files).blob();
+    const url = URL.createObjectURL(zipBlob);
+    playlistZipUrl = url;
+    playlistZipName = zipName;
+    const entry = { name: zipName, url };
+    playlistResultUrls.push(entry);
+    playlistSaveAllBtn.textContent = 'Save .zip';
+    addPlaylistResultRow(entry, { autoSave: true, prepend: true });
+    appendLog('app', `Zip ready: ${zipName} (${formatBytes(zipBlob.size)})`);
+  } catch (error) {
+    appendLog('app', `Zip failed: ${String(error)}`);
+    showError({
+      title: 'Could not build the .zip',
+      detail: 'The finished files are still listed below; save them individually.',
+    });
   }
 }
 
@@ -1370,9 +1419,9 @@ function confirmPlaylistDownload(options: {
     ];
     if (allDurations && totalDuration > 0) items.push(`Total duration: ${formatDuration(totalDuration)}`);
     if (estimatedBytes !== null) items.push(`Estimated output: ~${formatBytes(estimatedBytes)}`);
-    items.push('Files are processed one at a time in this tab; keep it open and allow multiple downloads in the browser.');
+    items.push('Files are processed one at a time in this tab and packed into one .zip at the end; keep it open.');
     confirmDetail.textContent =
-      'Each video is downloaded and converted separately. Large playlists can run out of memory; failed items are listed at the end.';
+      'Each video is downloaded and converted separately. When the playlist finishes, the files are bundled into a single .zip (no extra compression, no re-encoding); failed items are listed at the end.';
     confirmList.replaceChildren(
       ...items.map((text) => {
         const li = document.createElement('li');
@@ -1436,7 +1485,7 @@ async function startPlaylistDownload(): Promise<void> {
   phase = 'downloading';
   setBusy(true);
 
-  const done: Array<{ name: string; url: string }> = [];
+  const done: Array<{ name: string; blob: Blob }> = [];
   const failed: Array<{ title: string; error: string }> = [];
 
   const updatePlaylistBar = (ratio: number, title: string, suffix = '') => {
@@ -1499,11 +1548,12 @@ async function startPlaylistDownload(): Promise<void> {
       try {
         const result = await runSingleItem(ytdlp, info, plan, token);
         if (token.canceled) throw new CancelledError();
-        const url = URL.createObjectURL(new Blob([result.data as BlobPart], { type: plan.mimeType }));
-        const entry = { name: plan.fileName, url };
+        const blob = new Blob([result.data as BlobPart], { type: plan.mimeType });
+        const entry = { name: plan.fileName, url: URL.createObjectURL(blob) };
         playlistResultUrls.push(entry);
-        done.push(entry);
+        // Each file gets its own Save link; the whole set is zipped once at the end.
         addPlaylistResultRow(entry);
+        done.push({ name: plan.fileName, blob });
         appendLog('app', `Playlist item ${index + 1} done: ${plan.fileName}`);
       } catch (error) {
         if (token.canceled) throw new CancelledError();
@@ -1517,7 +1567,10 @@ async function startPlaylistDownload(): Promise<void> {
     if (token.canceled) throw new CancelledError();
     setBar(playlistBar, playlistFill, 1, 'done');
     playlistPercent.textContent = '100%';
-    playlistDetail.textContent = `Done · ${done.length} file${done.length === 1 ? '' : 's'}${failed.length ? ` · ${failed.length} failed` : ''}`;
+    playlistDetail.textContent = `Packing ${done.length} file${done.length === 1 ? '' : 's'} into .zip…`;
+    await buildPlaylistZip(done, playlist.title);
+    if (token.canceled) throw new CancelledError();
+    playlistDetail.textContent = `Done · ${done.length} file${done.length === 1 ? '' : 's'}${playlistZipUrl ? ' · .zip ready' : ''}${failed.length ? ` · ${failed.length} failed` : ''}`;
     renderPlaylistOutcome(done.length, failed);
     phase = 'ready';
   } catch (error) {
@@ -1748,16 +1801,7 @@ playlistList.addEventListener('change', (event) => {
 playlistAllBtn.addEventListener('click', () => setAllPlaylistItems(true));
 playlistNoneBtn.addEventListener('click', () => setAllPlaylistItems(false));
 playlistSaveAllBtn.addEventListener('click', () => {
-  const links = [...playlistResultList.querySelectorAll<HTMLAnchorElement>('a')];
-  links.forEach((link, index) => {
-    window.setTimeout(() => {
-      try {
-        link.click();
-      } catch {
-        /* ignore */
-      }
-    }, index * 400);
-  });
+  if (playlistZipUrl) triggerSave(playlistZipUrl, playlistZipName);
 });
 
 qualitySelect.addEventListener('change', updatePlanView);

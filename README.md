@@ -51,7 +51,7 @@ src/
   errors.ts      error messages
   util.ts        formatting
   types.ts
-tests/           68 unit tests + real YouTube format fixture
+tests/           69 unit tests + real YouTube format fixture
 scripts/
   copy-assets.mjs
   smoke-node.mjs
@@ -97,7 +97,7 @@ cached by the browser.
 ## Tests
 
 ```bash
-npm test                           # 68 unit tests
+npm test                           # 69 unit tests
 npm run typecheck
 (cd proxy && npm test)             # 12 proxy tests
 npm run smoke:node                 # yt-dlp in Node: list formats
@@ -253,9 +253,11 @@ has both `v` and `list` stays a single video; use the `/playlist?list=` link to 
 - Before starting, a dialog shows the number of videos, total duration and (for MP3) the estimated output size.
   Videos are processed one at a time in the tab: the **Playlist** bar shows the current item, while the Download and
   Convert bars belong to that item.
-- Each finished file is saved immediately (browsers may ask to allow multiple downloads). The **Files ready** list
-  keeps a Save link per file plus **Save all**; failed items are listed there and the loop continues with the next
-  video. A bot check or 429 stops the whole playlist with the usual message (load cookies or use a residential proxy).
+- When the playlist finishes, its files are packed into one **`.zip`** (`Playlist title.zip`, stored without extra
+  compression by `client-zip` 2.6.0, ZIP64 when needed) and saved once (the browser may ask to allow the download).
+  The **Files ready** list shows the zip first (plus **Save .zip**) and every file with its own Save link; failed
+  items are listed there and the loop continues with the next video. A bot check or 429 stops the whole playlist
+  with the usual message (load cookies or use a residential proxy).
 - Auto-start links work with playlists too, e.g. `?q=<playlist url> !mp3` or `?url=<playlist url>&type=mp3&quality=max`.
 
 ## Bot check
@@ -311,6 +313,7 @@ formats are available whenever the Worker's IP is not flagged.
 ## Pinned versions
 
 `@project516/yt-dlp-wasm` 0.9.2 (yt-dlp 2026.12.12, yt-dlp-ejs 0.9.0, Pyodide 314.0.8), `@ffmpeg/ffmpeg` 0.13.0,
+`client-zip` 2.6.0,
 `@ffmpeg/core` 0.13.0, `vite` 8.4.5, `typescript` 7.1.2, `vitest` 5.1.2, `@types/node` 26.6.12, `wrangler` 4.177.0.
 Exact versions only; both lockfiles are committed.
 
