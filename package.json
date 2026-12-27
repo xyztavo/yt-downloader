@@ -13,7 +13,10 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "smoke:node": "node scripts/smoke-node.mjs"
+    "smoke:node": "node scripts/smoke-node.mjs",
+    "server": "cd server && go run .",
+    "build:server": "cd server && go build -o ytd-server .",
+    "test:server": "cd server && go test ./..."
   },
   "dependencies": {
     "@ffmpeg/core": "0.13.0",

@@ -227,6 +227,38 @@ describe('original audio (copy, no conversion)', () => {
     expect(plan.extractAudio).toBe(false);
   });
 
+  it('picks the smallest AAC-LC muxed stream when only muxed formats exist', () => {
+    // Mirrors the web_embedded fallback: HLS/progressive muxed variants from
+    // 144p to 1080p; only the AAC track is used, so skip HE-AAC and big videos.
+    const lowHeAac: YtFormat = format({
+      format_id: '91',
+      vcodec: 'avc1.4D400C',
+      acodec: 'mp4a.40.5',
+      height: 144,
+      tbr: 136,
+    });
+    const hls1080: YtFormat = format({
+      format_id: '96',
+      vcodec: 'avc1.640028',
+      acodec: 'mp4a.40.2',
+      height: 1080,
+      tbr: 3403,
+    });
+    const progressive360: YtFormat = format({
+      format_id: '18',
+      vcodec: 'avc1.42001E',
+      acodec: 'mp4a.40.2',
+      height: 360,
+      tbr: 445,
+      filesize: 13_044_295,
+    });
+    const source = pickAudioCopySource(infoWith([hls1080, lowHeAac, progressive360, H264_720]));
+    expect(source).toMatchObject({ format: { format_id: '18' }, ext: 'm4a', fromVideo: true });
+    const plan = buildCopyAudioPlan(infoWith([progressive360]), source!);
+    expect(plan.extractAudio).toBe(true);
+    expect(plan.needsConversion).toBe(true);
+  });
+
   it('falls back to extracting AAC from a progressive MP4 when no audio-only stream exists', () => {
     const info = infoWith([PROGRESSIVE_360, H264_720]);
     const source = pickAudioCopySource(info);

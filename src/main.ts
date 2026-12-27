@@ -33,6 +33,7 @@ import {
   downloadFormat,
   extractInfoWithRetry,
   extractPlaylistWithRetry,
+  getBackendMaxWorkers,
   proxyUrlProblem,
 } from './ytdlp';
 
@@ -916,6 +917,16 @@ function computeM4aPoolSize(itemCount: number): number {
   if (typeof memoryGb === 'number') {
     size = Math.min(size, memoryGb >= 16 ? 4 : memoryGb >= 8 ? 3 : memoryGb >= 4 ? 2 : 1);
   }
+  // Go backend mode: workers are server-side jobs, not Pyodide instances, so
+  // the pool can use the server's MAX_WORKERS (up to 8) without browser RAM cost.
+  const backendMax = getBackendMaxWorkers();
+  if (backendMax > 0) {
+    let serverSize = Math.min(backendMax, 8, Math.max(2, cores - 1));
+    if (typeof memoryGb === 'number') {
+      serverSize = Math.min(serverSize, memoryGb >= 16 ? 8 : memoryGb >= 8 ? 6 : memoryGb >= 4 ? 3 : 2);
+    }
+    size = Math.max(size, serverSize);
+  }
   return Math.max(1, Math.min(size, itemCount));
 }
 
@@ -1218,7 +1229,7 @@ async function analyze(rawUrl: string, auto: AutoLink | null = null): Promise<bo
 
     const info = await extractInfoWithRetry(ytdlp, url, {
       isCancelled: () => token.canceled,
-      useClientFallback: !cookiesText,
+      useClientFallback: true,
       onRetry: (attempt, retries) => {
         engineText.textContent = `Bot check. Retrying (${attempt} of ${retries})…`;
         appendLog('app', `YouTube bot check; retry ${attempt}/${retries}`);
@@ -1337,6 +1348,8 @@ async function downloadParts(
 
     const file = await downloadFormat(ytdlp, info, plan.formatIds[index]!, {
       isCancelled: () => token.canceled,
+      // Backend asks the server to extract the audio track (muxed MP4 fallback).
+      audioOnly: plan.copyOnly === true && plan.extractAudio === true,
       onRetry: (attempt, retries) => {
         appendLog('app', `Download refused (403/bot check); retrying with a fresh extraction (${attempt}/${retries})`);
         downloadDetail.textContent = `${prefix}Retrying with a fresh extraction (${attempt}/${retries})…`;
@@ -1380,17 +1393,20 @@ async function convertParts(
   let embedCover: CoverImage | null = null;
 
   // Original audio copy mode: no MP3 encoding. Audio-only streams are copied
-  // directly (no ffmpeg at all); a progressive MP4 only has its AAC track
-  // extracted with -c:a copy (still no re-encode, takes well under a second).
+  // directly (no ffmpeg at all); a muxed MP4 only has its AAC track extracted
+  // with -c:a copy (still no re-encode, under a second). In Go backend mode
+  // the server already does that extraction, so the browser receives a ready
+  // .m4a and skips its own ffmpeg.wasm step.
   if (plan.copyOnly) {
-    if (plan.extractAudio) {
-      const video = parts[0]!;
-      const inputName = `input.${extOf(video.name, 'mp4')}`;
+    const first = parts[0]!;
+    const alreadyM4a = /\.m4a$/i.test(first.name) || first.mimeType === 'audio/mp4';
+    if (plan.extractAudio && !alreadyM4a) {
+      const inputName = `input.${extOf(first.name, 'mp4')}`;
       const label = `${prefix}${plan.conversionLabel}`;
       beginConversion(label);
       const startedAt = performance.now();
       output = await converter.run({
-        inputs: [{ name: inputName, data: video.data }],
+        inputs: [{ name: inputName, data: first.data }],
         args: extractAudioArgs(inputName, 'output.m4a'),
         outputName: 'output.m4a',
         durationSeconds: info.duration ?? null,
@@ -1398,10 +1414,12 @@ async function convertParts(
       });
       finishConversion(`${prefix}Audio extracted`, startedAt);
     } else {
-      output = parts[0]!.data;
+      output = first.data;
       setBar(convertBar, convertFill, 1, 'skipped');
       convertPercent.textContent = '—';
-      convertDetail.textContent = `${prefix}${plan.conversionLabel}.`;
+      convertDetail.textContent = `${prefix}${
+        plan.extractAudio ? 'Original audio extracted without re-encoding (server).' : `${plan.conversionLabel}.`
+      }`;
       progressAnnounce.textContent = 'No conversion needed. File ready.';
       postEmbedProgress('convert', 1);
     }
@@ -1555,12 +1573,17 @@ function confirmPlaylistDownload(options: {
     if (allDurations && totalDuration > 0) items.push(`Total duration: ${formatDuration(totalDuration)}`);
     if (estimatedBytes !== null) items.push(`Estimated output: ~${formatBytes(estimatedBytes)}`);
     if (options.parallelWorkers && options.parallelWorkers > 1) {
+      const backend = getBackendMaxWorkers() > 0;
       items.push(
-        `Parallel mode: ${options.parallelWorkers} browser Workers fetch different videos at once (uses more memory and CPU).`,
+        backend
+          ? `Parallel mode: ${options.parallelWorkers} Go backend workers (native yt-dlp processes, low RAM).`
+          : `Parallel mode: ${options.parallelWorkers} browser Workers fetch different videos at once (uses more memory and CPU).`,
       );
-      confirmDetail.textContent =
-        'Each video is downloaded and converted separately with its own yt-dlp Worker; the files are bundled into a single .zip at the end. ' +
-        'Parallel Workers use more memory than the normal flow.';
+      confirmDetail.textContent = backend
+        ? 'Each video is downloaded and converted separately by the Go backend; the files are bundled into a single .zip at the end. ' +
+          'Server-side jobs avoid loading multiple Pyodide instances in this tab.'
+        : 'Each video is downloaded and converted separately with its own yt-dlp Worker; the files are bundled into a single .zip at the end. ' +
+          'Parallel Workers use more memory than the normal flow.';
     } else {
       confirmDetail.textContent =
         'Each video is downloaded and converted separately; the next download starts while the current one converts. ' +
@@ -1675,7 +1698,7 @@ async function startPlaylistDownload(): Promise<void> {
         try {
           info = await extractInfoWithRetry(ytdlp, item.url, {
             isCancelled: () => token.canceled,
-            useClientFallback: !cookiesText,
+            useClientFallback: true,
             onRetry: (attempt, retries) => {
               downloadDetail.textContent = `${prefix}Bot check. Retrying (${attempt} of ${retries})…`;
               appendLog('app', `YouTube bot check (playlist item ${index + 1}); retry ${attempt}/${retries}`);
@@ -1944,7 +1967,7 @@ async function startParallelM4aPlaylist(
     try {
       const info = await extractInfoWithRetry(ytdlp, item.url, {
         isCancelled: isStopped,
-        useClientFallback: !cookiesText,
+        useClientFallback: true,
         onRetry: (attempt, retries) => {
           if (isStopped()) return;
           appendLog('app', `YouTube bot check (item ${index + 1}, worker ${worker.id}); retry ${attempt}/${retries}`);

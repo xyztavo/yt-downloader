@@ -365,7 +365,11 @@ export function pickAudioCopySource(info: Pick<YtInfo, 'formats' | 'duration'>):
     .sort(byRate);
   if (webm[0]) return { format: webm[0], ext: 'webm', rateKbps: formatBitrateKbps(webm[0]), fromVideo: false };
 
-  // Fallback: take the AAC track out of a progressive MP4 (copied, not re-encoded).
+  // Fallback: take the AAC track out of a muxed MP4 (copied, not re-encoded).
+  // Only the AAC track is used, so prefer AAC-LC (mp4a.40.2, 128 kbps) over
+  // HE-AAC and the smallest video stream that carries it: with the web_embedded
+  // fallback the only choices are muxed HLS/progressive variants (up to 1080p),
+  // and picking the smallest cuts the download from ~100 MB to ~13 MB.
   const progressive = (info.formats ?? [])
     .filter(
       (format) =>
@@ -373,7 +377,12 @@ export function pickAudioCopySource(info: Pick<YtInfo, 'formats' | 'duration'>):
         (format.ext ?? '').toLowerCase() === 'mp4' &&
         /^mp4a/i.test(format.acodec ?? ''),
     )
-    .sort((a, b) => (positive(b.tbr) ?? 0) - (positive(a.tbr) ?? 0) || a.format_id.localeCompare(b.format_id));
+    .sort((a, b) => {
+      const aLc = /^mp4a\.40\.2/i.test(a.acodec ?? '') ? 0 : 1;
+      const bLc = /^mp4a\.40\.2/i.test(b.acodec ?? '') ? 0 : 1;
+      if (aLc !== bLc) return aLc - bLc;
+      return (positive(a.tbr) ?? 0) - (positive(b.tbr) ?? 0) || a.format_id.localeCompare(b.format_id);
+    });
   if (progressive[0]) {
     return { format: progressive[0], ext: 'm4a', rateKbps: null, fromVideo: true };
   }

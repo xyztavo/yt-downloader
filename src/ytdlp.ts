@@ -40,6 +40,302 @@ export interface RuntimeLog {
   source: 'yt-dlp' | 'ffmpeg' | 'app';
 }
 
+// ---------------------------------------------------------------------------
+// Optional Go backend (server/ binary on :8787). When /api/health answers, the
+// browser uses lightweight HTTP calls instead of booting Pyodide Web Workers;
+// otherwise everything falls back to yt-dlp-wasm exactly as before.
+
+interface BackendHealth {
+  ok?: boolean;
+  engine?: string;
+  maxWorkers?: number;
+  ytDlp?: string;
+}
+
+const backendProbes = new Map<string, { promise: Promise<BackendHealth | null>; expires: number }>();
+let backendMaxWorkers = 0;
+
+/** Number of concurrent workers reported by the Go backend (0 = Pyodide mode). */
+export function getBackendMaxWorkers(): number {
+  return backendMaxWorkers;
+}
+
+function backendBase(config: ProxyConfig): string {
+  return config.url.replace(/\/+$/, '');
+}
+
+function probeBackend(config: ProxyConfig): Promise<BackendHealth | null> {
+  const base = backendBase(config);
+  const cacheKey = `${base}\u0000${config.key}`;
+  const now = Date.now();
+  const cached = backendProbes.get(cacheKey);
+  if (cached && cached.expires > now) return cached.promise;
+  const promise = (async (): Promise<BackendHealth | null> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    try {
+      const headers: Record<string, string> = {};
+      if (config.key) headers['X-Ytdlp-Key'] = config.key;
+      const res = await fetch(`${base}/api/health`, { headers, signal: controller.signal });
+      if (!res.ok) return null;
+      const data = (await res.json()) as BackendHealth;
+      if (!data || data.ok !== true || data.engine !== 'go') return null;
+      if (typeof data.maxWorkers === 'number' && data.maxWorkers > 0) {
+        backendMaxWorkers = Math.min(32, Math.floor(data.maxWorkers));
+      }
+      return data;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+  const entry = { promise, expires: now + 60_000 };
+  backendProbes.set(cacheKey, entry);
+  void promise.then((health) => {
+    if (health) entry.expires = Date.now() + 5 * 60_000;
+    else backendMaxWorkers = 0;
+  });
+  return promise;
+}
+
+interface RemoteProgressEvent {
+  type?: unknown;
+  downloadedBytes?: unknown;
+  totalBytes?: unknown;
+  speed?: unknown;
+  eta?: unknown;
+  filename?: unknown;
+  name?: unknown;
+  mimeType?: unknown;
+  size?: unknown;
+  message?: unknown;
+}
+
+/**
+ * Calls the native Go server (server/). Same public surface as the subset of
+ * YtDlp used by the app: extractInfo(url, options) and download(input, options,
+ * { onProgress }). One HTTP job per download; cancellation kills the native
+ * yt-dlp process on the server.
+ */
+class RemoteYtDlp {
+  private readonly base: string;
+  private readonly controllers = new Set<AbortController>();
+  private readonly activeJobs = new Set<string>();
+
+  constructor(
+    private readonly config: ProxyConfig,
+    private readonly cookies: string,
+    private readonly onLog: (line: string) => void,
+  ) {
+    this.base = backendBase(config);
+  }
+
+  private track(): AbortController {
+    const controller = new AbortController();
+    this.controllers.add(controller);
+    return controller;
+  }
+
+  private untrack(controller: AbortController): void {
+    this.controllers.delete(controller);
+  }
+
+  private headers(extra: Record<string, string> = {}): Record<string, string> {
+    const result: Record<string, string> = { ...extra };
+    if (this.config.key) result['X-Ytdlp-Key'] = this.config.key;
+    return result;
+  }
+
+  terminate(): void {
+    for (const controller of this.controllers) controller.abort();
+    this.controllers.clear();
+    for (const id of this.activeJobs) {
+      void fetch(`${this.base}/api/jobs/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: this.headers(),
+        keepalive: true,
+      }).catch(() => undefined);
+    }
+    this.activeJobs.clear();
+  }
+
+  async close(): Promise<void> {
+    this.terminate();
+  }
+
+  async run(_args: string[]): Promise<number> {
+    throw new Error('run() is not supported in Go backend mode');
+  }
+
+  private async responseError(res: Response): Promise<Error> {
+    let message = `HTTP ${res.status}`;
+    try {
+      const text = await res.text();
+      try {
+        const data = JSON.parse(text) as { error?: unknown };
+        if (data && typeof data.error === 'string' && data.error.trim()) message = data.error;
+        else if (text.trim()) message = text.trim();
+      } catch {
+        if (text.trim()) message = text.trim();
+      }
+    } catch {
+      /* ignore body read failure */
+    }
+    if (/cookies are no longer valid/i.test(message)) this.onLog(message);
+    return new Error(message);
+  }
+
+  async extractInfo(url: string, options: YtDlpJsonOptions = {}): Promise<Record<string, any>> {
+    const controller = this.track();
+    try {
+      const res = await fetch(`${this.base}/api/extract`, {
+        method: 'POST',
+        headers: this.headers({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          url,
+          cookies: this.cookies,
+          noplaylist: options.noplaylist !== false,
+          extract_flat: Boolean(options.extract_flat),
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw await this.responseError(res);
+      return (await res.json()) as Record<string, any>;
+    } finally {
+      this.untrack(controller);
+    }
+  }
+
+  async download(
+    input: string | Record<string, unknown>,
+    options: YtDlpJsonOptions = {},
+    downloadOptions: { onProgress?: (event: YtDlpProgress) => void } = {},
+  ): Promise<BrowserFile[]> {
+    let url = '';
+    if (typeof input === 'string') {
+      url = input;
+    } else {
+      const webpage = typeof input.webpage_url === 'string' ? input.webpage_url : '';
+      const id = typeof input.id === 'string' ? input.id : '';
+      url = webpage || (id ? `https://www.youtube.com/watch?v=${id}` : '');
+    }
+    if (!url) throw new UserError('Download failed', 'The video URL is missing for the backend download.');
+    const format = typeof options.format === 'string' ? options.format : '';
+    if (!format) throw new UserError('Download failed', 'No format was selected for the backend download.');
+    const onProgress = downloadOptions.onProgress;
+    const audioOnly = (options as { audioOnly?: unknown }).audioOnly === true;
+
+    const createController = this.track();
+    let jobID = '';
+    try {
+      const res = await fetch(`${this.base}/api/jobs`, {
+        method: 'POST',
+        headers: this.headers({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ url, format, cookies: this.cookies, audioOnly: audioOnly || undefined }),
+        signal: createController.signal,
+      });
+      if (!res.ok) throw await this.responseError(res);
+      const data = (await res.json()) as { id?: unknown };
+      if (typeof data.id !== 'string' || !data.id) throw new Error('ERROR: Backend did not return a job id');
+      jobID = data.id;
+    } finally {
+      this.untrack(createController);
+    }
+
+    this.activeJobs.add(jobID);
+    try {
+    const eventsController = this.track();
+    let doneInfo: { name: string; mimeType: string } | null = null;
+    try {
+      const res = await fetch(`${this.base}/api/jobs/${encodeURIComponent(jobID)}/events`, {
+        headers: this.headers(),
+        signal: eventsController.signal,
+      });
+      if (!res.ok || !res.body) throw await this.responseError(res);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      const numberOrNull = (value: unknown): number | null =>
+        typeof value === 'number' && Number.isFinite(value) ? value : null;
+      let buffer = '';
+      try {
+        while (!doneInfo) {
+          const { value, done } = await reader.read();
+          if (value) buffer += decoder.decode(value, { stream: true });
+          let newline = buffer.indexOf('\n');
+          while (newline >= 0) {
+            const line = buffer.slice(0, newline).trim();
+            buffer = buffer.slice(newline + 1);
+            newline = buffer.indexOf('\n');
+            if (!line) continue;
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(line);
+            } catch {
+              continue;
+            }
+            if (!parsed || typeof parsed !== 'object') continue;
+            const event = parsed as RemoteProgressEvent;
+            if (event.type === 'progress') {
+              onProgress?.({
+                type: 'download',
+                status: 'downloading',
+                downloadedBytes: numberOrNull(event.downloadedBytes),
+                totalBytes: numberOrNull(event.totalBytes),
+                speed: numberOrNull(event.speed),
+                eta: numberOrNull(event.eta),
+                filename: typeof event.filename === 'string' ? event.filename : null,
+              });
+            } else if (event.type === 'done') {
+              doneInfo = {
+                name: typeof event.name === 'string' && event.name ? event.name : 'download',
+                mimeType: typeof event.mimeType === 'string' && event.mimeType ? event.mimeType : 'application/octet-stream',
+              };
+              break;
+            } else if (event.type === 'error') {
+              const message =
+                typeof event.message === 'string' && event.message.trim() ? event.message : 'ERROR: Download failed';
+              if (/cookies are no longer valid/i.test(message)) this.onLog(message);
+              throw new Error(message);
+            }
+          }
+          if (done) break;
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined);
+      }
+      if (!doneInfo) throw new Error('ERROR: Download stream ended before completion');
+    } finally {
+      this.untrack(eventsController);
+    }
+
+    const fileController = this.track();
+    try {
+      const res = await fetch(`${this.base}/api/jobs/${encodeURIComponent(jobID)}/file`, {
+        headers: this.headers(),
+        signal: fileController.signal,
+      });
+      if (!res.ok) throw await this.responseError(res);
+      const data = new Uint8Array(await res.arrayBuffer());
+      onProgress?.({
+        type: 'download',
+        status: 'finished',
+        downloadedBytes: data.byteLength,
+        totalBytes: data.byteLength,
+        speed: null,
+        eta: null,
+        filename: doneInfo.name,
+      });
+      return [{ name: doneInfo.name, data, mimeType: doneInfo.mimeType }];
+    } finally {
+      this.untrack(fileController);
+    }
+    } finally {
+      this.activeJobs.delete(jobID);
+    }
+  }
+}
+
 /**
  * Mantém uma instância do yt-dlp. `terminate()` é a única forma de cancelar
  * um download em andamento; a próxima chamada a `get()` cria outra instância.
@@ -64,14 +360,20 @@ export class YtDlpRuntime {
     this.terminate();
     const token = {};
     this.pendingToken = token;
-    const promise = createYtDlp({
-      corsProxy: config.url,
-      corsProxyKey: config.key || undefined,
-      cookies: cookies || undefined,
-      snapshotURL: assetUrl('ytdlp/snapshot.bin'),
-      pyodideIndexURL: assetUrl('pyodide/'),
-      onLog: (line) => this.onLog(line),
-    }).then(
+    const promise = (async (): Promise<YtDlp> => {
+      const backend = await probeBackend(config);
+      if (backend) {
+        return new RemoteYtDlp(config, cookies, (line) => this.onLog(line)) as unknown as YtDlp;
+      }
+      return createYtDlp({
+        corsProxy: config.url,
+        corsProxyKey: config.key || undefined,
+        cookies: cookies || undefined,
+        snapshotURL: assetUrl('ytdlp/snapshot.bin'),
+        pyodideIndexURL: assetUrl('pyodide/'),
+        onLog: (line) => this.onLog(line),
+      });
+    })().then(
       (ytdlp) => {
         if (this.pendingToken !== token) {
           // Cancelado enquanto o runtime carregava: descarta esta instância.
@@ -134,7 +436,7 @@ const FALLBACK_PLAYER_CLIENTS = ['web_safari', 'tv', 'mweb', 'web_embedded', 'an
 export interface ExtractOptions {
   retries?: number;
   isCancelled: () => boolean;
-  /** Set to false when cookies are loaded (authenticated clients work better). */
+  /** Set to false to disable alternate-client retries (Go backend handles this itself). */
   useClientFallback?: boolean;
   /** Called before each retry (1 = first retry). */
   onRetry?: (attempt: number, retries: number) => void;
@@ -237,6 +539,12 @@ export interface DownloadOptions {
   retries?: number;
   /** Called before retrying with a fresh extraction (1 = first retry). */
   onRetry?: (attempt: number, retries: number) => void;
+  /**
+   * Backend only (Go server): when the plan needs only the audio track of a
+   * muxed MP4, ask the server to extract it as .m4a (ffmpeg -c:a copy) before
+   * streaming it to the browser, instead of sending the whole video.
+   */
+  audioOnly?: boolean;
 }
 
 /**
@@ -260,14 +568,16 @@ export async function downloadFormat(
   for (let attempt = 1; ; attempt++) {
     if (options.isCancelled()) throw new CancelledError();
     try {
+      const requestOptions: YtDlpJsonOptions & { audioOnly?: boolean } = {
+        format: formatId,
+        noplaylist: true,
+        fixup: 'never',
+        outtmpl: '%(title).120B [%(id)s].%(ext)s',
+      };
+      if (options.audioOnly && ytdlp instanceof RemoteYtDlp) requestOptions.audioOnly = true;
       const files = await ytdlp.download(
         (attempt === 1 ? info : videoUrl) as unknown as string | Record<string, unknown>,
-        {
-          format: formatId,
-          noplaylist: true,
-          fixup: 'never',
-          outtmpl: '%(title).120B [%(id)s].%(ext)s',
-        },
+        requestOptions,
         { onProgress: (event) => options.onProgress?.(event) },
       );
       if (options.isCancelled()) throw new CancelledError();
