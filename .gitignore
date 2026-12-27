@@ -8,5 +8,7 @@ public/ffmpeg/
 proxy/.dev.vars
 proxy/.wrangler/
 server/ytd-server
+server/ui/*
+!server/ui/.gitkeep
 .DS_Store
 *.log

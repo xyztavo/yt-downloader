@@ -15,7 +15,8 @@
     "test": "vitest run",
     "smoke:node": "node scripts/smoke-node.mjs",
     "server": "cd server && go run .",
-    "build:server": "cd server && go build -o ytd-server .",
+    "build:server": "node scripts/embed-ui.mjs && cd server && go build -o ytd-server .",
+    "app": "npm run build && npm run build:server",
     "test:server": "cd server && go test ./..."
   },
   "dependencies": {

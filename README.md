@@ -1,11 +1,10 @@
 # yt
 
-Personal YouTube downloader that runs in the browser: MP4 (no re-encoding) and MP3 (128/192/320 kbps).
-There are two engines: an optional **native Go backend** (`server/`, compiled single binary with no Python/Pyodide in the
-browser) and the original in-browser fallback where yt-dlp runs on Pyodide in a Web Worker, JS challenges are solved by
-yt-dlp-ejs on the browser's own JS engine, and ffmpeg.wasm merges or converts the files. The frontend probes
-`/api/health` on the configured proxy URL and uses the Go backend automatically when it answers; otherwise it falls back
-to Pyodide. Only the CORS relay / API endpoint is server-side.
+Personal YouTube downloader: MP4 (no re-encoding), MP3 (128/192/320 kbps) and M4A (original audio) for videos and
+playlists. The main way to run it is **locally**: a single native **Go binary** embeds the built web UI and serves it at
+`http://127.0.0.1:8787/`, running yt-dlp and ffmpeg as native processes (up to 8 in parallel) — **no tunnel, no proxy,
+no CORS, no Pyodide**. The hosted GitHub Pages build remains as a standalone fallback: it probes `/api/health` on the
+configured URL (a Cloudflare Worker relay) and uses the in-browser Pyodide/yt-dlp-wasm engine when no Go backend answers.
 
 Use it only for videos you own or are allowed to download. No DRM, paywall or login bypass.
 
@@ -14,18 +13,18 @@ Use it only for videos you own or are allowed to download. No DRM, paywall or lo
 ```
 Browser (static Vite + TypeScript)
 ├── src/main.ts             UI, progress, cancel, large-file confirmation
-├── Go backend (optional, server/ single binary, auto-detected via /api/health)
+├── Local Go app (server/ single binary; embeds the UI and serves http://127.0.0.1:8787/)
 │   ├── native yt-dlp subprocesses limited by MAX_WORKERS (goroutines + semaphore)
 │   ├── robust client fallback: default+cookies → clients+cookies → web_embedded
-│   ├── HLS fallback remuxed to MP4 with native ffmpeg
+│   ├── HLS fallback remuxed to MP4 with native ffmpeg; M4A jobs extract AAC to .m4a on the server
 │   ├── job API: POST /api/extract, POST /api/jobs, NDJSON progress, file streaming
-│   └── legacy CORS relay for yt-dlp-wasm (replaces proxy/server.mjs on :8787)
-├── Fallback: @project516/yt-dlp-wasm 0.9.2
+│   └── optional legacy CORS relay for yt-dlp-wasm at /?url=… (replaces proxy/server.mjs)
+├── Hosted fallback: @project516/yt-dlp-wasm 0.9.2 (when no local app is available)
 │   └── Web Worker (Pyodide 314.0.8): yt-dlp 2026.12.12 + yt-dlp-ejs 0.9.0
 ├── @ffmpeg/ffmpeg 0.13.0 + @ffmpeg/core 0.13.0 (single-thread)
 │   ├── MP4: H.264/AV1 video + AAC audio, -c copy
 │   └── MP3: libmp3lame, -ac 2
-└── fetch → Go backend / Cloudflare Worker → youtube.com / *.googlevideo.com
+└── fetch → local Go (same-origin) or Cloudflare Worker relay → youtube.com / *.googlevideo.com
 ```
 
 - The library wraps upstream yt-dlp unmodified. Only its documented API is used (`createYtDlp`, `extractInfo`,
@@ -89,7 +88,7 @@ proxy/
 
 - Node.js ≥ 25 (Node 26 recommended).
 - A browser with JSPI: Chrome/Edge 137+, Firefox 153+ or Safari 27+, on `https://` or `http://localhost`.
-- A Cloudflare account for the Worker (or run the Go backend locally/behind Cloudflare Tunnel).
+- A Cloudflare account only if you want the hosted GitHub Pages fallback relay (local app needs none).
 - Go ≥ 1.24 + ffmpeg on PATH for the native backend (`server/`). Node, Deno or Bun must be on the server
   host's PATH as yt-dlp's JS runtime (the Go process passes `--js-runtimes` automatically).
 
@@ -118,30 +117,34 @@ npm run dev
 First analysis downloads ~30 MB (yt-dlp snapshot + Pyodide); first conversion loads ~33 MB of ffmpeg. Both are
 cached by the browser.
 
-### Go backend (native, recommended locally / over the tunnel)
+### Local app (native Go + embedded UI, no tunnel/proxy)
 
-`server/` is a separate Go module (standard library only, no fx/DI framework needed for this small surface).
-Build and run it on port 8787 instead of `proxy/server.mjs`:
+`server/` is a separate Go module (standard library only). The built frontend (`dist/`) is embedded into the binary so
+one process serves the UI and the API on `http://127.0.0.1:8787` — same origin, no proxy, no tunnel, no CORS.
 
 ```bash
-npm run build:server                # builds server/ytd-server
-./server/ytd-server                 # reads ACCESS_KEY/ALLOWED_ORIGINS from proxy/.dev.vars or env
-# or: MAX_WORKERS=8 ./server/ytd-server
-npm run dev                         # frontend probes /api/health and switches automatically
+npm run app                         # npm run build + embed dist into server/ui + go build -o server/ytd-server
+./server/ytd-server                 # serves the app at http://127.0.0.1:8787/ (open it in the browser)
+# or: ACCESS_KEY=... HOST=127.0.0.1 PORT=8787 MAX_WORKERS=8 ./server/ytd-server
 ```
 
-- Reuses the same `ACCESS_KEY`, `HOST`, `PORT` and `ALLOWED_ORIGINS` as the Node proxy; `.dev.vars` is loaded
-  automatically (or set `YT_DOWNLOADER_ENV`).
+- `ACCESS_KEY` is required by the API. The local index.html is served with `window.__YTDLP_LOCAL__ = {url, key}` so the
+  local UI works out of the box; requests from the same origin are accepted automatically.
+- For development, `npm run dev` (Vite on :5173) still works: `npm run server` runs the Go server from source and serves
+  `../dist` if no embedded UI exists; the frontend probes `/api/health` on the configured URL and switches to native.
+- `.dev.vars` / env: `ACCESS_KEY`, `HOST`, `PORT`, `ALLOWED_ORIGINS`, `MAX_WORKERS` (default 8), `YTDLP_PATH`,
+  `FFMPEG_PATH`, `YTDLP_CACHE_DIR`, `YT_UI_DIR`.
 - Looks for `yt-dlp` in `YTDLP_PATH`, PATH, then `~/.cache/yt-downloader/yt-dlp`; if missing it downloads the official
-  standalone `yt-dlp` release there. It also needs `ffmpeg` for HLS→MP4 remux (and Node/Deno/Bun for yt-dlp-ejs).
-- `MAX_WORKERS` (default 8) caps concurrent native `yt-dlp` processes; each download job runs in its own goroutine and
-  progress streams as NDJSON (`POST /api/extract`, `POST /api/jobs`, `GET /api/jobs/{id}/events`, `/file`, `DELETE`).
-- The legacy yt-dlp-wasm CORS relay (`/?url=...`) is also implemented, so the same binary can serve both modes.
-- Parallel M4A playlist mode uses the reported `maxWorkers` on the backend instead of Pyodide Workers (up to 8).
-- `YTDLP_CACHE_DIR` overrides the binary/cache directory; `FFMPEG_PATH` overrides ffmpeg.
-
-If you run the Go backend behind Cloudflare Tunnel, point the frontend Proxy URL at that tunnel URL; `/api/health`
-is probed automatically and the browser remains stateless.
+  standalone `yt-dlp` release there. It also needs `ffmpeg` (MP3/MP4, HLS remux, M4A extraction) and Node/Deno/Bun as
+  yt-dlp's JS runtime.
+- `MAX_WORKERS` caps concurrent native `yt-dlp` processes; each job runs in its own goroutine and streams progress as
+  NDJSON (`POST /api/extract`, `POST /api/jobs`, `GET /api/jobs/{id}/events`, `/file`, `DELETE`).
+- M4A copy mode: audio-only formats are copied directly; when only muxed formats exist (the `web_embedded` fallback),
+  the picker chooses AAC-LC from the smallest muxed stream, and the job extracts it with `ffmpeg -vn -c:a copy` into
+  `.m4a` on the server (`audioOnly: true`) before streaming it to the browser.
+- Optional systemd user unit (this machine): `~/.config/systemd/user/yt-downloader-proxy.service` runs `server/ytd-server`
+  on `127.0.0.1:8787` so the local app is always available. No Cloudflare Tunnel or cloudflared service is used.
+- The legacy yt-dlp-wasm CORS relay (`/?url=...`) is also implemented for development/Pyodide mode.
 
 ## Tests
 
@@ -181,17 +184,16 @@ Response streams the upstream body; the real status, reason and headers come bac
 - Methods: GET, HEAD, POST, OPTIONS. Bodies and responses are streamed, never buffered.
 - The key is visible in the frontend bundle. It keeps random sites and scanners off the Worker; it is not a secret.
 
-Run the same proxy on a normal machine (residential egress, e.g. behind Cloudflare Tunnel):
+The Node relay's job (yt-dlp-wasm mode) is also served by the local Go binary at `http://127.0.0.1:8787/?url=...`; no
+tunnel is required because the local app talks to it same-origin. The Cloudflare Worker below stays as the optional
+relay for the hosted GitHub Pages fallback (it is not used when the local app is open).
+
+Run the Node relay locally if needed:
 
 ```bash
 cd proxy
-# ACCESS_KEY and optional ALLOWED_ORIGINS come from the environment or proxy/.dev.vars
 ALLOWED_ORIGINS="https://xyztavo.github.io" ACCESS_KEY="<key>" PORT=8787 npm run serve
 ```
-
-Or publish it with Cloudflare Tunnel: create a tunnel, add a Published application route
-`ytproxy.lunai.monster` → `http://127.0.0.1:8787`, save the token in `~/.cloudflared/ytproxy.token`, and run
-`cloudflared tunnel run --token-file ~/.cloudflared/ytproxy.token`.
 
 Deploy the Worker:
 
@@ -203,10 +205,10 @@ npx wrangler deploy
 npx wrangler secret put ACCESS_KEY
 ```
 
-If YouTube answers "Sign in to confirm you're not a bot" through the Worker, the app retries up to 3 times and now
-also retries alternate clients even when cookies are loaded. Cloudflare Workers use shared datacenter IPs; for a
-permanent residential setup run the Go backend (`server/ytd-server`) on the home machine behind Cloudflare Tunnel and
-point `VITE_PROXY_URL` (or the app's Proxy URL) at it — the frontend auto-detects `/api/health`.
+If YouTube answers "Sign in to confirm you're not a bot" through the Worker, the app retries up to 3 times and also
+retries alternate clients even when cookies are loaded. Cloudflare Workers use shared datacenter IPs; for the fast
+residential path run the local app (`./server/ytd-server`) and open `http://127.0.0.1:8787/` — YouTube then sees your
+own IP and no relay sits in between.
 
 ## Deploy the frontend
 
@@ -352,14 +354,15 @@ fallback mirrors with retries):
   `__Secure-3PSID` and `LOGIN_INFO`. A tiny file (under ~1 KB) usually means the export was made while logged out or
   from the wrong page. If the Log shows `The provided YouTube account cookies are no longer valid`, the file is stale:
   re-export it while signed in at youtube.com and load it again.
-- **Home Go backend through Cloudflare Tunnel (default in production).** The production `VITE_PROXY_URL` points at
-  `https://ytproxy.lunai.monster/` → `http://127.0.0.1:8787`, where `server/ytd-server` runs natively on a home
-  machine (`~/.cloudflared/ytproxy.token`; systemd user units `yt-downloader-proxy` and `cloudflared-ytproxy`, linger
-  enabled). The deployed page probes `/api/health`, finds the Go API and skips Pyodide entirely; YouTube sees the
-  residential IP and 8 native yt-dlp workers run in parallel. It only works while that machine is on; while it is
-  off, switch the Proxy URL in the app (or `VITE_PROXY_URL` in the build) to the shared Worker relay
-  `https://yt-downloader-proxy.gustavocluna81.workers.dev/` and the app falls back to Pyodide. The static relay still
-  needs the Worker or tunnel for CORS; the Go server also speaks the legacy relay protocol at `/`.
+- **Local app is the fast path (no tunnel/proxy).** Build the single binary with `npm run app`, run
+  `./server/ytd-server` (or the systemd user unit `yt-downloader-proxy`) and open `http://127.0.0.1:8787/`. The frontend
+  is embedded and served same-origin; `/api/health` is the Go server itself, so there is no Pyodide, no CORS relay and no
+  Cloudflare Tunnel. YouTube sees the machine's own IP and up to 8 native yt-dlp workers run in parallel. This works
+  independently of GitHub Pages; the hosted page is only the fallback for when you are away from this machine.
+- **Hosted GitHub Pages fallback.** `VITE_PROXY_URL` points at the Cloudflare Worker relay
+  (`https://yt-downloader-proxy.gustavocluna81.workers.dev/`), which forwards YouTube requests with CORS for the
+  browser-only Pyodide engine. The tunnel-era `ytproxy.lunai.monster` / `cloudflared-ytproxy` setup was removed; there
+  is no home tunnel anymore. If the local app is running on the same machine, use `http://127.0.0.1:8787/` directly.
 - **PO Token providers.** The Go backend does not bundle BotGuard/PO Token generation; `web_embedded` + cookies
   covers the bot check fallback. The TOS/account rules of YouTube still apply: exports made while logged out only
   contain guest cookies and change nothing; prefer a secondary account if you load cookies.

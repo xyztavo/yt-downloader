@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -21,6 +22,7 @@ type Server struct {
 	jobs           *JobManager
 	mux            *http.ServeMux
 	proxyTransport *http.Transport
+	uiOverride     fs.FS
 }
 
 func sameKey(a, b string) bool {
@@ -31,15 +33,25 @@ func sameKey(a, b string) bool {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Local web app + static assets are public (the UI served on 127.0.0.1
+	// has no tunnel/proxy). API and the legacy relay still require the key.
+	if isUIRequest(r) {
+		s.handleUI(w, r)
+		return
+	}
+
 	origin := r.Header.Get("Origin")
-	if !originAllowed(origin, s.cfg.AllowedOrigins) {
+	sameOrigin := origin == "" || origin == "http://"+r.Host || origin == "https://"+r.Host
+	if !sameOrigin && !originAllowed(origin, s.cfg.AllowedOrigins) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = io.WriteString(w, "Origin not allowed")
 		return
 	}
-	w.Header().Set("Access-Control-Allow-Origin", origin)
-	w.Header().Set("Vary", "Origin")
+	if origin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+	}
 	w.Header().Set(
 		"Access-Control-Expose-Headers",
 		"X-Ytdlp-Status, X-Ytdlp-Reason, X-Ytdlp-Response-Headers, X-Ytdlp-Name, X-Ytdlp-Mime, Content-Disposition, Content-Length",
@@ -49,6 +61,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "X-Ytdlp-Headers, X-Ytdlp-Key, Content-Type, Range")
 		w.Header().Set("Access-Control-Max-Age", "86400")
+		if r.Header.Get("Access-Control-Request-Private-Network") == "true" {
+			w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -248,7 +263,7 @@ func main() {
 	s.mux.HandleFunc("GET /api/jobs/{id}/events", s.handleJobEvents)
 	s.mux.HandleFunc("GET /api/jobs/{id}/file", s.handleJobFile)
 	s.mux.HandleFunc("DELETE /api/jobs/{id}", s.handleDeleteJob)
-	s.mux.HandleFunc("/", s.handleProxy)
+	s.mux.HandleFunc("/", s.handleRoot)
 
 	go s.cleanupJobsLoop()
 
@@ -261,7 +276,14 @@ func main() {
 	if jsState == "" {
 		jsState = "none"
 	}
-	log.Printf("yt-downloader Go server listening on http://%s", addr)
+	uiState := "frontend not built (npm run build && npm run build:server)"
+	if _, embedded := s.uiFS(); embedded {
+		uiState = "embedded frontend"
+	} else if fsys, _ := s.uiFS(); fsys != nil {
+		uiState = "frontend from dist/"
+	}
+	log.Printf("yt-downloader Go server listening on http://%s (%s)", addr, uiState)
+	log.Printf("open the app at http://%s/ — no tunnel or proxy needed", addr)
 	log.Printf("yt-dlp %s (%s) · js runtime: %s · ffmpeg: %s · workers: %d", engine.version, engine.ytdlp, jsState, ffmpegState, cfg.MaxWorkers)
 	if err := http.ListenAndServe(addr, s); err != nil {
 		log.Fatalf("server error: %v", err)

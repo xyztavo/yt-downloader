@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -267,5 +270,109 @@ func TestStrategyOrderPrefersLastGood(t *testing.T) {
 		if st.UseCookies {
 			t.Errorf("cookie strategy leaked without cookies: %+v", st)
 		}
+	}
+}
+
+func TestInjectLocalConfig(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/", nil)
+	html := injectLocalConfig("<html><head><title>x</title></head><body></body></html>", req, &Config{AccessKey: `k"ey`})
+	if !strings.Contains(html, `window.__YTDLP_LOCAL__={"key":"k\"ey","url":"http://127.0.0.1:8787/"}`) {
+		t.Errorf("script not injected correctly: %s", html)
+	}
+	if strings.Index(html, "window.__YTDLP_LOCAL__") > strings.Index(html, "</head>") {
+		t.Error("script should be inside <head>")
+	}
+}
+
+func TestIsUIRequest(t *testing.T) {
+	cases := []struct {
+		method, target string
+		want           bool
+	}{
+		{"GET", "/", true},
+		{"HEAD", "/assets/index-abc.js", true},
+		{"GET", "/?url=https%3A%2F%2Fwww.youtube.com%2F", false},
+		{"GET", "/api/health", false},
+		{"GET", "/api/jobs/x/file", false},
+		{"POST", "/api/jobs", false},
+		{"POST", "/?url=https%3A%2F%2Fwww.youtube.com%2F", false},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		if got := isUIRequest(req); got != tc.want {
+			t.Errorf("isUIRequest(%s %s) = %v, want %v", tc.method, tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestServeLocalUIWithoutAuthAndAPIWithKey(t *testing.T) {
+	uiDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html><head></head><body>ui</body></html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(uiDir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(uiDir, "assets", "app.js"), []byte("console.log(1)"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{
+		cfg:        &Config{AccessKey: "secret", AllowedOrigins: []string{"https://xyztavo.github.io"}},
+		uiOverride: os.DirFS(uiDir),
+	}
+	s.mux = http.NewServeMux()
+	s.mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	// The local UI and its assets load without Origin or key.
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `window.__YTDLP_LOCAL__`) {
+		t.Fatalf("GET / = %d %q", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/assets/app.js", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "text/javascript; charset=utf-8" || rec.Body.String() != "console.log(1)" {
+		t.Fatalf("GET asset = %d %q %q", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+
+	// API stays protected: no key → 403 even from the same origin; with key → 200.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/health", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:8787")
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("API without key = %d, want 403", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/health", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:8787")
+	req.Header.Set("X-Ytdlp-Key", "secret")
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"ok":true}` {
+		t.Fatalf("API with key = %d %q", rec.Code, rec.Body.String())
+	}
+
+	// A foreign origin is still rejected for API calls.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/health", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("X-Ytdlp-Key", "secret")
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("foreign origin API = %d, want 403", rec.Code)
+	}
+
+	// Hosted fallback preflight: allowed origin + private network access header.
+	req = httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:8787/api/health", nil)
+	req.Header.Set("Origin", "https://xyztavo.github.io")
+	req.Header.Set("Access-Control-Request-Method", "GET")
+	req.Header.Set("Access-Control-Request-Private-Network", "true")
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Private-Network") != "true" ||
+		rec.Header().Get("Access-Control-Allow-Origin") != "https://xyztavo.github.io" {
+		t.Fatalf("preflight = %d headers=%v", rec.Code, rec.Header())
 	}
 }

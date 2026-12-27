@@ -275,6 +275,19 @@ const converter = new FfmpegConverter((line) => appendLog('ffmpeg', line));
 // ---------------------------------------------------------------------------
 // Proxy settings
 
+/** Config for the local Go binary: the server injects this into index.html. */
+function localProxyConfig(): ProxyConfig | null {
+  const local = (window as Window & { __YTDLP_LOCAL__?: { url?: unknown; key?: unknown } }).__YTDLP_LOCAL__;
+  if (local && typeof local.url === 'string' && local.url.trim()) {
+    return { url: local.url, key: typeof local.key === 'string' ? local.key : '' };
+  }
+  return null;
+}
+
+function defaultProxyConfig(): ProxyConfig {
+  return localProxyConfig() ?? { ...BUILD_PROXY };
+}
+
 function loadProxyConfig(): ProxyConfig {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
@@ -285,9 +298,9 @@ function loadProxyConfig(): ProxyConfig {
       }
     }
   } catch {
-    /* no localStorage (private mode): use build defaults */
+    /* no localStorage (private mode): use local/build defaults */
   }
-  return { ...BUILD_PROXY };
+  return defaultProxyConfig();
 }
 
 let proxyConfig = loadProxyConfig();
@@ -2480,7 +2493,7 @@ saveProxyBtn.addEventListener('click', () => {
 
 resetProxyBtn.addEventListener('click', () => {
   if (busy) return;
-  proxyConfig = { ...BUILD_PROXY };
+  proxyConfig = defaultProxyConfig();
   proxyUrlInput.value = proxyConfig.url;
   proxyKeyInput.value = proxyConfig.key;
   try {
