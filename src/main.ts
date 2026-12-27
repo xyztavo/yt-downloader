@@ -121,6 +121,7 @@ const playlistResultCard = $('playlist-result-card');
 const playlistResultList = $('playlist-result-list');
 const playlistResultFailed = $('playlist-result-failed');
 const playlistSaveAllBtn = $<HTMLButtonElement>('playlist-save-all');
+const playlistRetryFailedBtn = $<HTMLButtonElement>('playlist-retry-failed');
 const canceledBox = $('canceled-box');
 
 const logPanel = $<HTMLDetailsElement>('log-panel');
@@ -200,6 +201,10 @@ let playlist: PlaylistState | null = null;
 let playlistResultUrls: Array<{ name: string; url: string }> = [];
 let playlistZipUrl: string | null = null;
 let playlistZipName = '';
+/** Items from the last playlist run that did not finish (failed or skipped), for Retry failed. */
+let lastFailedItems: PlaylistItemState[] = [];
+/** Mode settings of the last playlist run, reused by Retry failed. */
+let lastRunSettings: { kind: Kind; kbps: Mp3Bitrate; videoTarget: string | null } | null = null;
 const MAX_PLAYLIST_ITEMS = 500;
 /** Extra yt-dlp runtimes of a running parallel M4A playlist (terminated on cancel/end). */
 let activePoolExtras: YtDlpRuntime[] = [];
@@ -641,16 +646,21 @@ function populatePlaylistOptions(auto: AutoLink | null): void {
   tabVideo.setAttribute('aria-disabled', 'false');
   tabAudio.setAttribute('aria-disabled', 'false');
   tabCopy.setAttribute('aria-disabled', 'false');
-  activeKind = 'video';
+  // Playlists default to M4A (original audio, no encoding): fastest and
+  // lightest. Explicit auto links (!mp3 / !mp4) still pick their mode.
+  activeKind = 'copy';
 
   if (auto) {
     if (auto.type === 'mp3') {
       bitrateSelect.value = String(mp3BitrateFor(auto.quality));
       activeKind = 'audio';
-    } else if (auto.quality) {
-      const digits = /(\d{2,4})/.exec(auto.quality);
-      const target = digits ? digits[1]! : /^(max|best)$/.test(auto.quality) ? 'max' : '';
-      qualitySelect.value = PLAYLIST_MP4_TARGETS.some(([value]) => value === target) ? target : '';
+    } else {
+      activeKind = 'video';
+      if (auto.quality) {
+        const digits = /(\d{2,4})/.exec(auto.quality);
+        const target = digits ? digits[1]! : /^(max|best)$/.test(auto.quality) ? 'max' : '';
+        qualitySelect.value = PLAYLIST_MP4_TARGETS.some(([value]) => value === target) ? target : '';
+      }
     }
   }
 
@@ -727,10 +737,18 @@ function clearPlaylistResults(): void {
   playlistResultUrls = [];
   playlistZipUrl = null;
   playlistZipName = '';
+  lastFailedItems = [];
   playlistResultList.replaceChildren();
   playlistResultFailed.replaceChildren();
   playlistResultFailed.hidden = true;
+  playlistRetryFailedBtn.hidden = true;
   playlistResultCard.hidden = true;
+}
+
+function updateRetryFailedButton(): void {
+  const count = lastFailedItems.length;
+  playlistRetryFailedBtn.hidden = count === 0;
+  playlistRetryFailedBtn.textContent = `Retry failed (${count})`;
 }
 
 function triggerSave(url: string, name: string): void {
@@ -771,7 +789,7 @@ function addPlaylistResultRow(entry: { name: string; url: string }, options: { a
 }
 
 /** Packs the finished playlist files into one .zip (stored, no recompression). */
-async function buildPlaylistZip(done: Array<{ name: string; blob: Blob }>, title: string): Promise<void> {
+async function buildPlaylistZip(done: Array<{ name: string; blob: Blob }>, title: string, suffix = ''): Promise<void> {
   if (done.length === 0) return;
   const used = new Set<string>();
   const files = done.map((item) => ({
@@ -779,7 +797,7 @@ async function buildPlaylistZip(done: Array<{ name: string; blob: Blob }>, title
     input: item.blob,
     lastModified: new Date(),
   }));
-  const zipName = `${safeTitle(title, 'playlist')}.zip`;
+  const zipName = `${safeTitle(title, 'playlist')}${suffix}.zip`;
   try {
     const zipBlob = await downloadZip(files).blob();
     const url = URL.createObjectURL(zipBlob);
@@ -809,12 +827,14 @@ function renderPlaylistOutcome(done: number, failed: Array<{ title: string; erro
       }),
     );
     playlistResultFailed.hidden = false;
+  } else {
+    playlistResultFailed.replaceChildren();
+    playlistResultFailed.hidden = true;
   }
-  if (done === 0 && failed.length > 0) {
-    playlistResultCard.hidden = true;
-  } else if (done > 0) {
-    playlistResultCard.hidden = false;
-  }
+  // Keep the card visible when everything failed, so the reasons and the
+  // Retry failed button stay reachable.
+  playlistResultCard.hidden = done === 0 && failed.length === 0;
+  updateRetryFailedButton();
 }
 
 function populateOptions(): void {
@@ -1096,6 +1116,7 @@ function refreshControls(): void {
   playlistNoneBtn.disabled = busy;
   workersSelect.disabled = busy;
   playlistSaveAllBtn.disabled = busy;
+  playlistRetryFailedBtn.disabled = busy;
 
   const playlistCount = playlist ? selectedPlaylistItems().length : 0;
   const canDownload = playlist ? playlistCount > 0 : currentPlan !== null;
@@ -1737,6 +1758,9 @@ async function startPlaylistDownload(): Promise<void> {
   });
   if (!confirmed || busy) return;
 
+  lastRunSettings = { kind, kbps, videoTarget };
+  lastFailedItems = [];
+
   if (poolSize > 1) {
     const ran = await startParallelPlaylist(selected, poolSize, config, kind, kbps, videoTarget);
     if (ran) return;
@@ -1762,6 +1786,7 @@ async function startPlaylistDownload(): Promise<void> {
 
   const done: Array<{ name: string; blob: Blob }> = [];
   const failed: Array<{ title: string; error: string }> = [];
+  const doneIdx = new Set<number>();
   let completed = 0;
 
   const prefixFor = (index: number): string =>
@@ -1863,6 +1888,7 @@ async function startPlaylistDownload(): Promise<void> {
         // Each file gets its own Save link; the whole set is zipped once at the end.
         addPlaylistResultRow(entry);
         done.push({ name: plan.fileName, blob });
+        doneIdx.add(index);
         appendLog('app', `Playlist item ${index + 1} done: ${plan.fileName}`);
       } catch (error) {
         if (token.canceled || error instanceof CancelledError) throw new CancelledError();
@@ -1876,6 +1902,7 @@ async function startPlaylistDownload(): Promise<void> {
     }
 
     if (token.canceled) throw new CancelledError();
+    lastFailedItems = selected.filter((_, idx) => !doneIdx.has(idx));
     setBar(playlistBar, playlistFill, 1, 'done');
     playlistPercent.textContent = '100%';
     playlistDetail.textContent = `Packing ${done.length} file${done.length === 1 ? '' : 's'} into .zip…`;
@@ -1886,6 +1913,7 @@ async function startPlaylistDownload(): Promise<void> {
     phase = 'ready';
   } catch (error) {
     if (token.canceled || error instanceof CancelledError) return;
+    lastFailedItems = selected.filter((_, idx) => !doneIdx.has(idx));
     phase = 'ready';
     renderPlaylistOutcome(done.length, failed);
     showError(explainError(error, { proxyUrl: config.url, hasCookies: Boolean(cookiesText), cookiesRejected }));
@@ -1898,7 +1926,7 @@ async function startPlaylistDownload(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Parallel playlist download (M4A copy mode)
+// Parallel playlist download
 
 interface PoolWorker {
   id: number;
@@ -1969,6 +1997,8 @@ class PoolBotCheckError extends Error {
  * In browser-only Pyodide mode it is used for M4A copy playlists (each slot
  * has its own Pyodide Worker). Returns false only when the pool could not
  * even start, so the caller can fall back to the sequential pipeline.
+ * `cooldownMs` is the shared bot-check cooldown (20 s for Retry failed runs);
+ * `zipSuffix` is appended to the zip name (" (retry)").
  */
 async function startParallelPlaylist(
   selected: PlaylistItemState[],
@@ -1977,9 +2007,11 @@ async function startParallelPlaylist(
   kind: Kind,
   kbps: Mp3Bitrate,
   videoTarget: string | null,
+  cooldownMs = 8000,
+  zipSuffix = '',
 ): Promise<boolean> {
   const total = selected.length;
-  if (poolSize <= 1 || total === 0) return false;
+  if (poolSize < 1 || total === 0) return false;
   const embedMetadata = metadataCheck.checked;
 
   clearError();
@@ -2042,6 +2074,7 @@ async function startParallelPlaylist(
 
   const done: Array<{ name: string; blob: Blob }> = [];
   const failed: Array<{ title: string; error: string }> = [];
+  const doneIndices = new Set<number>();
   let nextIndex = 0;
   let completed = 0;
 
@@ -2050,7 +2083,7 @@ async function startParallelPlaylist(
   // retried a few times, and only repeated failures on several items in a row
   // stop the run. Anything already finished is still packed into the .zip.
   const backendMode = getBackendMaxWorkers() > 0;
-  const BOT_COOLDOWN_MS = 8000;
+  const BOT_COOLDOWN_MS = cooldownMs;
   const MAX_BOT_RETRIES = 3;
   const MAX_CONSECUTIVE_BOT_FAILS = 3;
   let cooldownUntil = 0;
@@ -2206,6 +2239,7 @@ async function startParallelPlaylist(
       // Each file gets its own Save link; the whole set is zipped once at the end.
       addPlaylistResultRow(entry);
       done.push({ name: chosenPlan.fileName, blob });
+      doneIndices.add(index);
       worker.lastName = chosenPlan.fileName;
       appendLog('app', `Playlist item ${index + 1} done (worker ${worker.id}): ${chosenPlan.fileName}`);
       updatePoolWorker(worker, {
@@ -2354,13 +2388,14 @@ async function startParallelPlaylist(
     if (token.canceled) return true;
 
     const abortedError = abort.error;
+    lastFailedItems = selected.filter((_, idx) => !doneIndices.has(idx));
     if (done.length > 0) {
       // Package whatever finished, even if a bot check stopped the rest.
       const ratio = total > 0 ? completed / total : 0;
       setBar(playlistBar, playlistFill, ratio, abortedError !== null ? 'error' : 'running');
       playlistPercent.textContent = formatPercent(ratio);
       playlistDetail.textContent = `Packing ${done.length} file${done.length === 1 ? '' : 's'} into .zip…`;
-      await buildPlaylistZip(done, playlist?.title ?? 'playlist');
+      await buildPlaylistZip(done, playlist?.title ?? 'playlist', zipSuffix);
       if (token.canceled) throw new CancelledError();
     }
 
@@ -2405,6 +2440,73 @@ async function startParallelPlaylist(
   }
   return true;
 }
+
+/**
+ * Re-runs only the items that failed (or were skipped) in the last playlist
+ * run, using the same mode/settings, with a longer bot-check cooldown (20 s)
+ * and the currently selected worker count. Produces a separate
+ * "<playlist> (retry).zip"; the first zip is untouched.
+ */
+async function retryFailedPlaylist(): Promise<void> {
+  if (busy) return;
+  const items = lastFailedItems.slice();
+  const settings = lastRunSettings;
+  if (items.length === 0 || !settings) return;
+  const config = currentProxy();
+  if (!config) return;
+
+  const backendWorkers = getBackendMaxWorkers();
+  const poolSize =
+    backendWorkers > 0
+      ? Math.max(1, Math.min(items.length, selectedWorkers()))
+      : Math.max(1, Math.min(items.length, computePlaylistPoolSize(items.length)));
+
+  const allDurations = items.every((item) => item.duration !== null);
+  const totalDuration = items.reduce((sum, item) => sum + (item.duration ?? 0), 0);
+  const estimatedBytes =
+    settings.kind === 'audio' && allDurations && totalDuration > 0
+      ? Math.round((settings.kbps * 1000 * totalDuration) / 8)
+      : null;
+  const videoLabel =
+    PLAYLIST_MP4_TARGETS.find(([value]) => value === settings.videoTarget)?.[1] ?? PLAYLIST_MP4_TARGETS[0]![1];
+
+  const confirmed = await confirmPlaylistDownload({
+    count: items.length,
+    kind: settings.kind,
+    kbps: settings.kbps,
+    videoLabel,
+    totalDuration,
+    allDurations,
+    estimatedBytes,
+    parallelWorkers: poolSize > 1 ? poolSize : undefined,
+  });
+  if (!confirmed || busy) return;
+
+  clearError();
+  hideCanceled();
+  lastRunSettings = settings;
+  appendLog('app', `Retrying ${items.length} failed item${items.length === 1 ? '' : 's'} (20 s bot-check cooldown)`);
+  const ran = await startParallelPlaylist(
+    items,
+    poolSize,
+    config,
+    settings.kind,
+    settings.kbps,
+    settings.videoTarget,
+    20000,
+    ' (retry)',
+  );
+  if (!ran) {
+    showError({
+      title: 'Could not start the retry',
+      detail: 'Reload the page or analyze the playlist again and try once more.',
+    });
+  }
+}
+
+playlistRetryFailedBtn.addEventListener('click', () => {
+  void retryFailedPlaylist();
+});
 
 // ---------------------------------------------------------------------------
 // Cancel

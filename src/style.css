@@ -702,6 +702,10 @@ select {
   color: var(--fg);
 }
 
+.retry-failed {
+  margin-top: 10px;
+}
+
 .playlist-failed {
   margin: 10px 0 0;
   padding-left: 16px;

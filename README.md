@@ -307,10 +307,11 @@ has both `v` and `list` stays a single video; use the `/playlist?list=` link to 
 - The playlist is listed flat (id, title, duration) — each video's formats are extracted only when its download
   starts. Entries are listed with checkboxes (all selected by default; **All** / **None** buttons). The first 500
   entries are listed.
-- Pick **MP3** (128/192/320 kbps, applied to every selected video; 192 default), **MP4** with a per-video target
-  (*Best H.264* default, *Highest available (may be AV1)*, or a height such as 1080p / 720p / 360p — each video gets
-  the exact height when it exists, otherwise the closest one below), or **M4A** (original audio copied without MP3
-  encoding: best AAC/Opus per video, or the AAC track extracted from a progressive MP4; fastest, no tags/cover).
+- The playlist mode defaults to **M4A** (original audio copied without MP3 encoding: best AAC/Opus per video, or the
+  AAC track extracted from a muxed MP4; fastest, no tags/cover). You can switch to **MP3** (128/192/320 kbps, applied
+  to every selected video; 192 default) or **MP4** with a per-video target (*Best H.264* default, *Highest available
+  (may be AV1)*, or a height such as 1080p / 720p / 360p — each video gets the exact height when it exists, otherwise
+  the closest one below). Explicit auto links (`!mp3` / `!mp4`) still select their mode.
 - Before starting, a dialog shows the number of videos, total duration and (for MP3) the estimated output size.
   The **Playlist** bar shows the current item; the Download and Convert bars show each item's download and
   conversion. Downloading/decoding of item *i+1* starts as soon as item *i* begins converting (yt-dlp and ffmpeg
@@ -326,9 +327,13 @@ has both `v` and `list` stays a single video; use the `/playlist?list=` link to 
   a cooldown (8 s), the affected item is retried up to 3 times, and only 3 items failing in a row after those retries
   stop the remaining workers. Items that truly fail are listed and skipped so the rest continues. Whatever finished
   (including after an abort) is always packed into the `.zip`, and **Save .zip** (or the fallback Save all) delivers
-  all files at once; the worker list is a compact 2-column grid with ellipsized titles and a max height so 8 workers
-  do not eat the tab. A single video (or browser mode with fewer items than needed for a pool) uses the sequential
-  pipeline.
+  all files at once; the worker list is a compact 2-column grid with ellipsized titles and a max height so even 16+
+  workers do not eat the tab.
+- **Retry failed:** when any item fails or is skipped, a **Retry failed (N)** button appears under the failure list
+  (even when everything failed). It re-runs only those items with the same mode/settings, the selected worker count
+  and a longer 20 s bot-check cooldown, producing `<playlist> (retry).zip`; the first zip stays untouched. The button
+  keeps the new shortfall when something fails again. A single video (or browser mode with fewer items than needed
+  for a pool) uses the sequential pipeline.
 - When the playlist finishes, its files are packed into one **`.zip`** (`Playlist title.zip`, stored without extra
   compression by `client-zip` 2.6.0, ZIP64 when needed) and saved once (the browser may ask to allow the download).
   The **Files ready** list shows the zip first (plus **Save .zip**) and every file with its own Save link; failed
